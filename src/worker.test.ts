@@ -32,8 +32,8 @@ test('reads every local bot, skips paired-server bots, follows cursors, and name
     [['Cofounder', 1]]
   )
   assert.deepEqual(board.failures, [
-    { bot: 'Broken', reason: 'bot not found' },
-    { bot: 'Busy', reason: 'coupé à 500 cartes' }
+    { hostId: 'local', bot: 'Broken', reason: 'bot not found' },
+    { hostId: 'local', bot: 'Busy', reason: 'coupé à 500 cartes' }
   ])
   assert.deepEqual(board.avatars, { Cofounder: 'data:image/svg+xml;base64,AA' })
   assert.ok(calls.every((args) => args.at(-1) === '--json'))
@@ -208,6 +208,8 @@ test("a snooze kept here holds until its date and wins over Orca's earlier one; 
     loadedAt: NOW,
     failures: [],
     avatars: {},
+    hosts: [],
+    selectedHosts: ['local'],
     snoozedHere: [],
     items: [item({ number: 1 }), item({ number: 2, snoozedUntil: NOW + DAY }), item({ number: 3 })]
   }
@@ -216,7 +218,7 @@ test("a snooze kept here holds until its date and wins over Orca's earlier one; 
     snoozed.items.map((row) => row.snoozedUntil),
     [NOW + 2 * DAY, NOW + 3 * DAY, null]
   )
-  assert.deepEqual(snoozed.snoozedHere, [1, 2])
+  assert.deepEqual(snoozed.snoozedHere, ['1', '2'])
   assert.deepEqual(
     waitingOnYou(snoozed, NOW).map((row) => row.number),
     [3]
@@ -233,7 +235,7 @@ test('the first read notifies nothing; later, one arrival names its bot and seve
   const a = item({ number: 1, bot: 'Cofounder', title: 'Choisir' })
   const b = item({ number: 2, bot: 'Release Manager' })
   assert.deepEqual(arrivals(null, [a]), [])
-  assert.deepEqual(arrivals(new Map([[1, 'Cofounder']]), [a, b]), [b])
+  assert.deepEqual(arrivals(new Map([['1', 'Cofounder']]), [a, b]), [b])
   assert.deepEqual(notificationOf([a]), { title: 'Cofounder a besoin de toi', body: '1 Choisir' })
   assert.deepEqual(notificationOf([a, b]), {
     title: "2 nouvelles cartes t'attendent",
@@ -254,13 +256,13 @@ test('an unreadable bot keeps its items known, so its answer is no flood, and th
   const b = item({ number: 2, bot: 'Broken' })
   const known = nextKnown(
     new Map([
-      [1, 'Cofounder'],
-      [2, 'Broken']
+      ['1', 'Cofounder'],
+      ['2', 'Broken']
     ]),
     [a],
-    ['Broken']
+    [{ hostId: 'local', bot: 'Broken', reason: 'offline' }]
   )
-  assert.deepEqual([...known.keys()], [1, 2])
+  assert.deepEqual([...known.keys()], ['1', '2'])
   assert.deepEqual(arrivals(known, [a, b]), [])
   assert.deepEqual(attentionLine([a], ['Broken']), {
     text: 'Bots 1+',
@@ -456,6 +458,8 @@ test('a delivered handoff keeps the item honestly in needs_you until Orca moves 
     loadedAt: NOW,
     failures: [],
     avatars: {},
+    hosts: [],
+    selectedHosts: ['local'],
     snoozedHere: [],
     items: [
       item({ number: 1, questionId: 'e1' }),

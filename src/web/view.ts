@@ -48,7 +48,7 @@ function botChips(board: Board): BotChip[] {
       const own = board.items.filter((item) => item.bot === name)
       return {
         name,
-        avatar: board.avatars[name] ?? null,
+        avatar: own.every((item) => item.hostId === 'local') ? (board.avatars[name] ?? null) : null,
         needsYou: own.filter((item) => item.status === 'needs_you' && !isSnoozed(item, board.loadedAt)).length,
         open: own.length
       }
@@ -65,7 +65,7 @@ export function buildView(board: Board, chosen: Choices): View {
   const shown = filtered.filter((item) => !isSnoozed(item, now))
   const snoozed = filtered
     .filter((item) => isSnoozed(item, now))
-    .sort((a, b) => (a.snoozedUntil ?? 0) - (b.snoozedUntil ?? 0) || a.number - b.number)
+    .sort((a, b) => (a.snoozedUntil ?? 0) - (b.snoozedUntil ?? 0) || a.number - b.number || a.key.localeCompare(b.key))
   const { count, oldestAt } = needsYou(shown)
   const waitingBots = new Set(shown.filter((item) => item.status === 'needs_you').map((item) => item.bot)).size
   const sections: { status: GroupKey; label: string; items: BotItem[] }[] = [
@@ -114,20 +114,19 @@ export function isDetailFresh(detail: Pick<ItemDetail, 'questionEventId'>, item:
 
 /** Drops cached details whose questionEventId no longer matches the latest board items. */
 export function pruneStaleDetails<T extends { status: string; detail?: Pick<ItemDetail, 'questionEventId'> }>(
-  details: Record<number, T>,
-  items: readonly Pick<BotItem, 'number' | 'questionId'>[]
-): Record<number, T> {
-  const byNumber = new Map(items.map((item) => [item.number, item]))
+  details: Record<string, T>,
+  items: readonly Pick<BotItem, 'key' | 'questionId'>[]
+): Record<string, T> {
+  const byKey = new Map(items.map((item) => [item.key, item]))
   let changed = false
-  const next: Record<number, T> = {}
+  const next: Record<string, T> = {}
   for (const [key, entry] of Object.entries(details)) {
-    const number = Number(key)
-    const item = byNumber.get(number)
+    const item = byKey.get(key)
     if (entry.status === 'ready' && entry.detail && (!item || !isDetailFresh(entry.detail, item))) {
       changed = true
       continue
     }
-    next[number] = entry
+    next[key] = entry
   }
   return changed ? next : details
 }

@@ -1,3 +1,4 @@
+import { itemKey } from './items'
 import type { BotItem } from './protocol'
 import { language, setLanguage, type Language } from './i18n'
 
@@ -20,6 +21,9 @@ export const DAY = 86_400_000
 
 export function item(fields: Partial<BotItem> & Pick<BotItem, 'number'>): BotItem {
   return {
+    hostId: 'local',
+    hostName: 'local',
+    key: itemKey(fields.hostId ?? 'local', fields.number),
     bot: 'Cofounder',
     status: 'needs_you',
     title: `Carte ${fields.number}`,

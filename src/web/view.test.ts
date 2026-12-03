@@ -18,6 +18,8 @@ const board = (items: Board['items'], avatars: Board['avatars'] = {}): Board => 
   failures: [],
   items,
   avatars,
+  hosts: [],
+  selectedHosts: ['local'],
   snoozedHere: []
 })
 const chosen = { bot: null, open: DEFAULT_OPEN, uncapped: [] }
