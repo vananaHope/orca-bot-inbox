@@ -94,10 +94,12 @@ test('more than five questions keep five and count the rest; a question with no 
   const decisions = Array.from({ length: 7 }, (_, at) => ({ question: `Q${at + 1} ?`, replies: [] }))
   const many = toItemDetail({ item: { question: { text: 'Contexte', decisions } } })
   assert.deepEqual([many.decisions.length, many.moreDecisions], [5, 2])
-  const lone = toItemDetail({ item: { question: { text: 'Première liste, 9 lignes.' } } })
+  const lone = toItemDetail({ item: { question: { eventId: 'e42', text: 'Première liste, 9 lignes.' } } })
+  assert.equal(lone.questionEventId, 'e42')
   assert.deepEqual(lone.decisions, [{ question: 'Première liste, 9 lignes.', replies: [] }])
   assert.equal(lone.explanation, null)
   assert.deepEqual(toItemDetail({}), {
+    questionEventId: '',
     decisions: [],
     moreDecisions: 0,
     explanation: null,

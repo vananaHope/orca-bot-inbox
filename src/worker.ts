@@ -7,7 +7,7 @@ import { toItemDetail } from './detail.ts'
 import { resolveLanguage, setLanguage, t } from './i18n.ts'
 import type { Board, BotItem, ItemDetail } from './protocol.ts'
 import { botAvatars } from './server/avatars.ts'
-import { run } from './server/exec.ts'
+import { CommandError, parseJsonErrorEnvelope, run } from './server/exec.ts'
 
 /** Pages of 100, the CLI's maximum; a bot past this many open items is cut short. */
 const PAGE = 100
@@ -18,17 +18,38 @@ type Runner = (args: string[]) => Promise<string>
 
 const orcaCli: Runner = (args) => run('orca', args)
 
-type Envelope<T> = { ok?: boolean; result?: T; error?: { message?: string } }
+type Envelope<T> = { ok?: boolean; result?: T; error?: { code?: string; message?: string } }
 
 async function cli<T>(runner: Runner, args: string[]): Promise<T> {
   const parsed = JSON.parse(await runner([...args, '--json'])) as Envelope<T>
-  if (parsed.ok === false || parsed.result === undefined) throw new Error(parsed.error?.message ?? 'no result')
+  if (parsed.ok === false || parsed.result === undefined) {
+    const message = parsed.error?.message ?? 'no result'
+    throw new CommandError(message, { errorCode: parsed.error?.code, errorMessage: parsed.error?.message })
+  }
   return parsed.result
 }
 
+function extractCliError(failure: unknown): { code: string; message: string; combined: string } {
+  if (failure instanceof CommandError) {
+    const parsed = parseJsonErrorEnvelope(failure.stdout) ?? parseJsonErrorEnvelope(failure.stderr)
+    const code = failure.errorCode ?? parsed?.code ?? ''
+    const message = failure.errorMessage ?? parsed?.message ?? failure.message
+    return {
+      code,
+      message,
+      combined: [code, message, failure.stderr, failure.stdout].filter(Boolean).join(' ')
+    }
+  }
+  const raw = failure instanceof Error ? failure.message : String(failure)
+  const parsed = parseJsonErrorEnvelope(raw)
+  const code = parsed?.code ?? ''
+  const message = parsed?.message ?? raw
+  return { code, message, combined: [code, message].filter(Boolean).join(' ') }
+}
+
 async function botNames(runner: Runner): Promise<string[]> {
-  const { bots } = await cli<{ bots?: { name?: unknown }[] }>(runner, ['bot', 'list'])
-  return (bots ?? []).flatMap((bot) => (typeof bot.name === 'string' ? [bot.name] : []))
+  const { bots } = await cli<{ bots?: { name?: unknown; server?: unknown }[] }>(runner, ['bot', 'list'])
+  return (bots ?? []).flatMap((bot) => (typeof bot.name === 'string' && !bot.server ? [bot.name] : []))
 }
 
 async function openItems(runner: Runner, bot: string): Promise<{ items: BotItem[]; cut: boolean }> {
@@ -88,64 +109,175 @@ export function answerBody(number: number, title: string, answers: readonly Answ
   return t().answerBody(number, title, answers)
 }
 
+export type AnswerResult = {
+  sent: boolean
+  stale?: boolean
+  reason?: string
+  error?: string
+  question?: string
+  deliveryOnly?: boolean
+}
+
 /**
- * Sends the person's answer into the chat that owns the item, as Orca's mail between bots does: no
- * host or CLI call answers a question as the owner, so the bot reads it as a message and goes on.
- * The item is read again first, so an answer never lands on a question already settled.
+ * Sends the person's answer into the chat that owns the item via `orca orchestration send --type handoff`:
+ * Orca's CLI has no owner-answer write command, so this delivers a wake message to the bot while the
+ * item stays honestly in `needs_you` until Orca itself records an update.
+ * The item is read again first, and sending is refused if the open question changed since the panel drew it.
  */
 export async function answerItem(
   runner: Runner,
   number: number,
   answers: readonly Answer[],
-  alreadyAnswered: string | null = null
-): Promise<{ sent: boolean; reason?: string; question?: string }> {
+  alreadyAnswered: string | null = null,
+  expectedQuestionEventId?: string | null,
+  env: NodeJS.ProcessEnv = process.env
+): Promise<AnswerResult> {
   const given = answers
     .map((answer) => ({ question: clean(answer.question), reply: clean(answer.reply).slice(0, MAX_REPLY) }))
     .filter((answer) => answer.reply)
-  if (!given.length) return { sent: false, reason: t().pickAnAnswer }
+  if (!given.length) return { sent: false, reason: t().pickAnAnswer, error: t().pickAnAnswer }
   const { item } = await cli<{
     item?: { status?: unknown; title?: unknown; owner?: { name?: unknown }; question?: { eventId?: unknown } | null }
   }>(runner, ['bot', 'item', 'show', String(number)])
   const bot = item?.owner?.name
-  if (item?.status !== 'needs_you' || typeof bot !== 'string') return { sent: false, reason: t().noLongerNeedsYou }
+  if (item?.status !== 'needs_you' || typeof bot !== 'string')
+    return { sent: false, reason: t().noLongerNeedsYou, error: t().noLongerNeedsYou }
   const question = typeof item.question?.eventId === 'string' ? item.question.eventId : ''
-  if (question && question === alreadyAnswered) return { sent: false, reason: t().alreadyAnswered(bot) }
+  if (expectedQuestionEventId !== undefined && (expectedQuestionEventId ?? '') !== question) {
+    const message = t().questionChanged
+    return { sent: false, stale: true, reason: message, error: message }
+  }
+  if (question && question === alreadyAnswered) {
+    const message = t().alreadyAnswered(bot)
+    return { sent: false, reason: message, error: message }
+  }
   const title = typeof item.title === 'string' ? item.title : ''
-  await cli(runner, [
+  const args = [
     'orchestration',
     'send',
-    '--from',
-    'plugin:bot-inbox',
+    ...(env.ORCA_AGENT_SESSION_ID?.trim() ? [] : ['--from', 'plugin:bot-inbox']),
     '--to',
     `bot:${bot}`,
     '--type',
-    'status',
+    'handoff',
     '--item',
     String(number),
     '--subject',
     t().answerSubject(number),
     '--body',
     answerBody(number, title, given)
-  ])
-  return { sent: true, question }
+  ]
+  try {
+    await cli(runner, args)
+  } catch (failure) {
+    const info = extractCliError(failure)
+    const cause = info.code && !info.message.includes(info.code) ? `${info.code}: ${info.message}` : info.message
+    const message = t().sendFailedOpenChat(cause)
+    return { sent: false, reason: message, error: message }
+  }
+  return { sent: true, question, deliveryOnly: true }
 }
 
 type OpenWorkspace = (workspaceId: string) => Promise<unknown>
 
-/** The chat's workspace, as `orca agent list` names it, shown in Orca: the person answers there. */
+export type OpenChatResult = {
+  opened: boolean
+  reason?: string
+  code?: 'closed' | 'missing_bot' | 'permission' | 'cli_error' | 'gone'
+}
+
+const normalizeSessionId = (id: string) => id.replace(/^chat:/, '').replace(/^orca_session_id:/, '')
+
+const PERMISSION_ERROR = /permission|denied|forbidden|unauthori|refus|fenced|consent/i
+const CLOSED_CHAT_CODE = /^(?:chat_closed|chat_not_found)$/i
+const CLOSED_CHAT_MESSAGE =
+  /\b(?:has no open chat|no open chat|unknown chat|closed chat|archived chat)\b|\bchat\s+(?:is\s+)?(?:closed|archived|not open|not found|no longer open)\b|\bcannot\s+(?:re)?open\s+(?:a\s+)?closed\s+chat\b/i
+
+function isClosedChatError(info: { code: string; message: string }): boolean {
+  return CLOSED_CHAT_CODE.test(info.code) || CLOSED_CHAT_MESSAGE.test(info.message)
+}
+
+async function openWorkspaceFallback(
+  runner: Runner,
+  open: OpenWorkspace,
+  chatId: string,
+  bot: string
+): Promise<boolean> {
+  try {
+    const { agents } = await cli<{ agents?: { orcaSessionId?: unknown; worktreeId?: unknown; workspace?: unknown }[] }>(
+      runner,
+      ['agent', 'list']
+    )
+    const byChat = chatId
+      ? agents?.find(
+          (agent) => typeof agent.orcaSessionId === 'string' && normalizeSessionId(agent.orcaSessionId) === chatId
+        )?.worktreeId
+      : undefined
+    const byBot =
+      typeof byChat !== 'string' && bot ? agents?.find((agent) => agent.workspace === bot)?.worktreeId : undefined
+    const workspaceId = typeof byChat === 'string' ? byChat : byBot
+    if (typeof workspaceId !== 'string') return false
+    await open(workspaceId)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Opens the exact bot chat tab via `orca bot chats open <chatId> --bot <bot> --focus` first,
+ * falling back to opening the workspace only when the chat is closed or no chatId is available.
+ */
 export async function openChat(
   runner: Runner,
   open: OpenWorkspace,
-  chatId: string
-): Promise<{ opened: boolean; reason?: string }> {
-  const { agents } = await cli<{ agents?: { orcaSessionId?: unknown; worktreeId?: unknown }[] }>(runner, [
-    'agent',
-    'list'
-  ])
-  const workspaceId = agents?.find((agent) => agent.orcaSessionId === chatId)?.worktreeId
-  if (typeof workspaceId !== 'string') return { opened: false, reason: t().chatGone }
-  await open(workspaceId)
-  return { opened: true }
+  chatId?: string | null,
+  bot?: string
+): Promise<OpenChatResult> {
+  const rawChatId = typeof chatId === 'string' ? chatId.trim() : ''
+  const target = rawChatId ? normalizeSessionId(rawChatId) : ''
+  const ownerBot = typeof bot === 'string' ? bot.trim() : ''
+
+  if (target && ownerBot) {
+    try {
+      const reopened = await cli<{ chatId?: unknown; focused?: unknown }>(runner, [
+        'bot',
+        'chats',
+        'open',
+        target,
+        '--bot',
+        ownerBot,
+        '--focus'
+      ])
+      if (typeof reopened?.chatId === 'string' && reopened.focused === true) return { opened: true }
+      return { opened: false, code: 'cli_error', reason: t().chatCliFailed('unexpected response') }
+    } catch (failure) {
+      const info = extractCliError(failure)
+      if (PERMISSION_ERROR.test(info.code) || PERMISSION_ERROR.test(info.combined)) {
+        const cause = info.code && !info.message.includes(info.code) ? `${info.code}: ${info.message}` : info.message
+        return { opened: false, code: 'permission', reason: t().chatPermissionDenied(cause) }
+      }
+      if (isClosedChatError(info)) {
+        if (await openWorkspaceFallback(runner, open, target, ownerBot))
+          return { opened: true, code: 'closed', reason: t().chatClosedOpenedWorkspace }
+        return { opened: false, code: 'closed', reason: t().chatClosed }
+      }
+      const cause = info.code && !info.message.includes(info.code) ? `${info.code}: ${info.message}` : info.message
+      return { opened: false, code: 'cli_error', reason: t().chatCliFailed(cause) }
+    }
+  }
+
+  if (!target && ownerBot) {
+    if (await openWorkspaceFallback(runner, open, '', ownerBot)) return { opened: true }
+    return { opened: false, code: 'gone', reason: t().chatGone }
+  }
+
+  if (target && !ownerBot) {
+    if (await openWorkspaceFallback(runner, open, target, '')) return { opened: true }
+    return { opened: false, code: 'missing_bot', reason: t().chatMissingBot }
+  }
+
+  return { opened: false, code: 'gone', reason: t().chatGone }
 }
 
 /** Snoozes kept by this plugin, by item number, with the time each one ends. */
@@ -167,8 +299,9 @@ export function withSnoozes(board: Board, snoozes: Snoozes, now: number): Board 
 export type Answered = Record<string, { question: string; at: number }>
 
 /**
- * An item whose current question this panel already answered waits on its bot, not on you, until
- * the bot moves it or asks something else; then the record no longer matches and is ignored.
+ * Marks items whose current question already received a handoff message from this panel without
+ * hiding them from `needs_you`: the item stays honestly in `needs_you` until Orca itself moves it
+ * or replaces its question.
  */
 export function withAnswers(board: Board, answered: Answered): Board {
   const items = board.items.map((item) => {
@@ -177,9 +310,7 @@ export function withAnswers(board: Board, answered: Answered): Board {
       return item
     return {
       ...item,
-      status: 'waiting' as const,
-      answeredAt: sent.at,
-      waitsOn: t().readingYourAnswer(item.bot, t().time(sent.at))
+      answeredAt: sent.at
     }
   })
   return { ...board, items }
@@ -339,9 +470,19 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   orca.commands.register('bot-inbox.open', () => openPanel(orcaCli))
   orca.panels.handle('board.load', () => (latest && Date.now() - latest.loadedAt < FRESH_MS ? latest : read()))
-  orca.panels.handle('item.answer', async ({ number, answers }) => {
+  orca.panels.handle('item.answer', async ({ number, answers, expectedQuestionEventId }) => {
     const sent = await answered()
-    const result = await answerItem(orcaCli, number, answers, sent[String(number)]?.question ?? null)
+    const result = await answerItem(
+      orcaCli,
+      number,
+      answers,
+      sent[String(number)]?.question ?? null,
+      expectedQuestionEventId
+    )
+    if (result.stale) {
+      await read().catch(log)
+      return result
+    }
     if (result.sent && result.question) {
       // only what still matches an open question is kept, so the store never grows
       const open = new Map((latestRead?.items ?? []).map((item) => [String(item.number), item.questionId]))
@@ -350,7 +491,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       await orca.storage.set(ANSWERS_KEY, kept)
       if (latestRead) await publish(latestRead)
     }
-    // the bot picks it up within seconds: read again soon so the card leaves Needs you
+    // the bot picks it up within seconds: read again soon to reflect any real Orca status transition
     if (result.sent) setTimeout(() => void read().catch(log), SETTLE_MS)
     return result
   })
@@ -367,8 +508,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     return latestRead ? publish(latestRead) : read()
   })
   orca.panels.handle('item.show', ({ number }) => showItem(orcaCli, number))
-  orca.panels.handle('chat.open', ({ chatId }) =>
-    openChat(orcaCli, (workspaceId) => orca.host.call('workspace.open', { workspaceId }), chatId)
+  orca.panels.handle('chat.open', ({ chatId, bot }) =>
+    openChat(orcaCli, (workspaceId) => orca.host.call('workspace.open', { workspaceId }), chatId, bot)
   )
   orca.panels.handle('item.focus', (request) => {
     orca.panels.post('item.focus', { number: request.number, open: request.open ?? [], unfold: request.unfold })

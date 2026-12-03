@@ -51,6 +51,8 @@ export type Deadline = {
 export type FocusRequest = { number: number; open?: ('detail' | 'history')[]; unfold?: boolean }
 
 export type ItemDetail = {
+  /** The eventId of the question this detail was loaded for, or empty string when none. */
+  questionEventId: string
   /** What the bot asks, at most five, each with the replies it offers (the recommended one marked). */
   decisions: { question: string; replies: { label: string; recommended: boolean }[] }[]
   /** Questions past the fifth, left to the chat. */
@@ -80,14 +82,32 @@ declare module 'orca' {
     'board.load': { output: Board }
     /** One item's full content, as `orca bot item show` gives it. */
     'item.show': { input: { number: number }; output: ItemDetail }
-    /** Shows the bot's workspace holding this chat, where the person answers. */
-    'chat.open': { input: { chatId: string }; output: { opened: boolean; reason?: string } }
+    /** Shows the bot's chat or workspace, where the person answers. */
+    'chat.open': {
+      input: { chatId?: string | null; bot?: string }
+      output: {
+        opened: boolean
+        reason?: string
+        code?: 'closed' | 'missing_bot' | 'permission' | 'cli_error' | 'gone'
+      }
+    }
     /** Unfolds one item in every open panel: what a command or `orca plugin dev request` uses to show it. */
     'item.focus': { input: FocusRequest; output: { posted: boolean } }
     /** Sends the person's answers into the chat that owns the item, once the item still waits on them. */
     'item.answer': {
-      input: { number: number; answers: { question: string; reply: string }[] }
-      output: { sent: boolean; reason?: string }
+      input: {
+        number: number
+        answers: { question: string; reply: string }[]
+        expectedQuestionEventId?: string | null
+      }
+      output: {
+        sent: boolean
+        stale?: boolean
+        reason?: string
+        error?: string
+        question?: string
+        deliveryOnly?: boolean
+      }
     }
     /** Sets an item aside until a time, or brings it back with null; kept in the plugin's own store. */
     'item.snooze': { input: { number: number; until: number | null }; output: Board }

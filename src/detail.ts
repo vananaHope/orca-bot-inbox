@@ -18,7 +18,7 @@ type RawDecision = { question?: unknown; replies?: { label?: unknown; recommende
 type RawShow = {
   item?: {
     description?: unknown
-    question?: { text?: unknown; gist?: unknown; decisions?: RawDecision[] } | null
+    question?: { eventId?: unknown; text?: unknown; gist?: unknown; decisions?: RawDecision[] } | null
   }
   events?: RawEvent[]
 }
@@ -135,6 +135,7 @@ export function toItemDetail(raw: RawShow): ItemDetail {
     .sort((a, b) => b.at - a.at)
 
   return {
+    questionEventId: typeof asked?.eventId === 'string' ? asked.eventId : '',
     decisions: loneQuestion ? [{ question: loneQuestion, replies: [] }] : decisions.slice(0, MAX_DECISIONS),
     moreDecisions: Math.max(0, decisions.length - MAX_DECISIONS),
     explanation,
