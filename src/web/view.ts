@@ -42,7 +42,7 @@ export type View = {
 }
 
 /** The bots in the strip: those with something waiting on you first, then by name. */
-function botChips(board: Board): BotChip[] {
+function botChips(board: Board, now: number): BotChip[] {
   const groups = new Map<string, BotChip>()
   for (const item of board.items) {
     const key = botKey(item)
@@ -54,7 +54,7 @@ function botChips(board: Board): BotChip[] {
       open: 0
     }
     chip.open++
-    if (item.status === 'needs_you' && !isSnoozed(item, board.loadedAt)) chip.needsYou++
+    if (item.status === 'needs_you' && !isSnoozed(item, now)) chip.needsYou++
     groups.set(key, chip)
   }
   return [...groups.values()].sort(
@@ -62,12 +62,11 @@ function botChips(board: Board): BotChip[] {
   )
 }
 
-export function buildView(board: Board, chosen: Choices): View {
-  const bots = botChips(board)
+export function buildView(board: Board, chosen: Choices, now = Date.now()): View {
+  const bots = botChips(board, now)
   // a stored choice whose bot left the board falls back to all, instead of hiding everything
   const picked = bots.find((chip) => chip.key === chosen.bot)
   const bot = picked?.key ?? null
-  const now = board.loadedAt
   const filtered = picked ? board.items.filter((i) => botKey(i) === picked.key) : board.items
   const shown = filtered.filter((item) => !isSnoozed(item, now))
   const snoozed = filtered
@@ -186,34 +185,46 @@ export const seenValue = (item: BotItem) => item.questionId ?? `${item.status}:$
 
 export function readSeen(value: unknown): Record<string, string> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return {}
-  // Even an empty legacy object belongs to an existing local inbox.
-  return { 'seen-host:local:seeded': '1', ...(value as Record<string, string>) }
+
+  const entries = value as Record<string, string>
+  const keys = Object.keys(entries)
+  // An empty or numeric legacy store already has a local unread baseline.
+  return !keys.length || keys.some((key) => /^\d+$/.test(key)) ? { 'seen-host:local:seeded': '1', ...entries } : entries
 }
-/** Reserve non-item keys for host baselines. Legacy numeric entries already track the local baseline. */
+
+const botPrefix = (hostId: string) => 'seen-bot:' + JSON.stringify(hostId) + ':'
+export const botSeenKey = (hostId: string, bot: string) => botPrefix(hostId) + bot + ':seeded'
+
 export function seedSeen(board: Board, seen: Record<string, string>) {
   const next = { ...seen }
   let changed = false
-  const selected = new Set(board.selectedHosts.map((id) => `seen-host:${id}:seeded`))
+  const selected = new Set(board.selectedHosts)
   for (const marker of Object.keys(next)) {
-    if (
-      marker.startsWith('seen-host:') &&
-      marker.endsWith(':seeded') &&
-      next[marker] === '1' &&
-      !selected.has(marker)
-    ) {
-      next[marker] = 'inactive'
-      changed = true
-    }
+    if (!marker.startsWith('seen-host:') || !marker.endsWith(':seeded') || next[marker] === 'inactive') continue
+    const id = marker.slice('seen-host:'.length, -':seeded'.length)
+    if (selected.has(id)) continue
+    next[marker] = 'inactive'
+    for (const key of Object.keys(next)) if (key.startsWith(botPrefix(id)) && key.endsWith(':seeded')) delete next[key]
+    changed = true
   }
   for (const host of board.hosts) {
-    const marker = `seen-host:${host.id}:seeded`
-    if (!selected.has(marker) || next[marker] === '1' || !host.reachable) continue
-    if (next[marker] === 'inactive' || host.id !== 'local' || !Object.keys(seen).some((key) => /^\d+$/.test(key))) {
-      for (const row of board.items)
-        if (row.hostId === host.id && row.status === 'needs_you') next[row.key] = seenValue(row)
+    if (!selected.has(host.id) || !host.reachable) continue
+    const marker = 'seen-host:' + host.id + ':seeded'
+    // Version 1 tracked only hosts. Preserve its existing unread items when migrating.
+    const legacy = next[marker] === '1'
+    const first = new Set((host.completeBots ?? []).filter((bot) => next[botSeenKey(host.id, bot)] !== '1'))
+    if (first.size) {
+      if (!legacy) {
+        for (const row of board.items)
+          if (row.hostId === host.id && first.has(row.bot) && row.status === 'needs_you') next[row.key] = seenValue(row)
+      }
+      for (const bot of first) next[botSeenKey(host.id, bot)] = '1'
+      changed = true
     }
-    next[marker] = '1'
-    changed = true
+    if (next[marker] !== '2') {
+      next[marker] = '2'
+      changed = true
+    }
   }
   return changed ? next : seen
 }

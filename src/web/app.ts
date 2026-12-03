@@ -13,6 +13,7 @@ import {
   isDetailFresh,
   readSeen,
   seedSeen,
+  botSeenKey,
   seenValue,
   isSnoozed,
   moreLabel,
@@ -850,7 +851,7 @@ function Group({
                     key=${item.key}
                     item=${item}
                     avatar=${item.hostId === 'local' ? (board.avatars[item.bot] ?? null) : null}
-                    now=${board.loadedAt}
+                    now=${Date.now()}
                     showBot=${showBot}
                     expanded=${actions.expanded === item.key}
                     detail=${actions.details[item.key]}
@@ -932,7 +933,7 @@ export function App() {
 
   const isFresh = (item: BotItem) =>
     seen !== null &&
-    seen[`seen-host:${item.hostId}:seeded`] === '1' &&
+    seen[botSeenKey(item.hostId, item.bot)] === '1' &&
     item.status === 'needs_you' &&
     !isSnoozed(item, Date.now()) &&
     seen[item.key] !== seenValue(item)
@@ -1034,7 +1035,10 @@ export function App() {
       if (reads.get(item.key) === token) setDetails((all) => ({ ...all, [item.key]: { status: 'ready', detail } }))
     } catch (failure) {
       const reason = failure instanceof Error ? failure.message : String(failure)
-      if (reads.get(item.key) === token) setDetails((all) => ({ ...all, [item.key]: { status: 'failed', reason } }))
+      if (reads.get(item.key) === token)
+        setDetails((all) =>
+          background && all[item.key]?.status === 'ready' ? all : { ...all, [item.key]: { status: 'failed', reason } }
+        )
     } finally {
       if (reads.get(item.key) === token) reads.delete(item.key)
     }
@@ -1094,7 +1098,7 @@ export function App() {
     if (!item) return
     const cached = details[item.key]
     if (cached?.status !== 'ready' || !isDetailFresh(cached.detail, item)) void loadDetail(item)
-    if (isSnoozed(item, board.loadedAt)) return
+    if (isSnoozed(item, Date.now())) return
     setOpen((list) => (list.includes(item.status) ? list : [...list, item.status]))
   }, [board])
 
@@ -1240,7 +1244,8 @@ export function App() {
     </main>`
   }
 
-  const fresh = board.items.filter((item) => isFresh(item) && !isSnoozed(item, board.loadedAt))
+  const discoveryError = board.selectedHosts.some((id) => id !== 'local') ? board.discoveryError : undefined
+  const fresh = board.items.filter(isFresh)
   return html`<main>
     <div class="header">
       <div style="flex:1;min-width:0">
@@ -1283,10 +1288,10 @@ export function App() {
     <p class="announce" role="status" aria-live="polite">${announce ?? ''}</p>
     <${BotStrip} bots=${view.bots} current=${view.bot} onPick=${setBot} />
     ${
-      board.failures.length || board.discoveryError
+      board.failures.length || discoveryError
         ? html`<div class="notice" role="status">
             <strong>${strings.partial}</strong
-            >${board.discoveryError && html`<div>${board.discoveryError}</div>`}${board.failures.map((failure) => html`<div>${strings.failure(failure.wholeHost ? t().hostLabel(failure.bot) : failure.bot, failure.reason)}</div>`)}
+            >${discoveryError && html`<div>${discoveryError}</div>`}${board.failures.map((failure) => html`<div>${strings.failure(failure.wholeHost ? t().hostLabel(failure.bot) : failure.bot, failure.reason)}</div>`)}
           </div>`
         : null
     }

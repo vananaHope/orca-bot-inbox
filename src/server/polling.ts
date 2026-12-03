@@ -2,7 +2,7 @@ import type { OrcaWorkerApi } from 'orca/worker'
 import type { Board, HostInfo } from '../protocol.ts'
 import { t } from '../i18n.ts'
 
-type HostRead = Pick<Board, 'items' | 'avatars' | 'failures'>
+type HostRead = Pick<Board, 'items' | 'avatars' | 'failures'> & Pick<HostInfo, 'completeBots'>
 type Snapshot = HostRead & { error?: string; at: number }
 const CATALOG_TTL = 90_000
 const local: HostInfo = { id: 'local', name: 'local' }
@@ -28,6 +28,7 @@ export function hostPoller(
   let catalog = [local]
   let selected = ['local']
   let generation = 0
+  let requestOrder = 0
   let selectionTicket = 0
   let generationController = new AbortController()
   let loadedAt = 0
@@ -89,6 +90,7 @@ export function hostPoller(
         ? {
             ...host,
             reachable: snapshot.error === undefined,
+            completeBots: snapshot.completeBots,
             ...(snapshot.error !== undefined && { error: snapshot.error })
           }
         : host
@@ -195,18 +197,20 @@ export function hostPoller(
   }
   async function select(hostIds: unknown) {
     await initialized
-    const ticket = ++selectionTicket
-    if (!Array.isArray(hostIds)) throw new Error(t().unknownHost)
+    if (!Array.isArray(hostIds) || !hostIds.every((id) => typeof id === 'string')) throw new Error(t().unknownHost)
+    const order = ++requestOrder
     const ids: string[] = []
     for (const id of hostIds) {
-      if (typeof id !== 'string') throw new Error(t().unknownHost)
       const host = await resolve(id)
       if (!ids.includes(host.id)) ids.push(host.id)
     }
+    // Only a newer, validated request supersedes an earlier selection.
+    if (order < selectionTicket) return
+    selectionTicket = order
     await change(async () => {
-      if (ticket === selectionTicket) await save(ids.length ? ids : ['local'])
+      if (order === selectionTicket) await save(ids.length ? ids : ['local'])
     })
-    if (ticket === selectionTicket) await refresh(true, true)
+    if (order === selectionTicket) await refresh(true, true)
   }
   function completeAt(id: string) {
     const snapshot = snapshots.get(id)

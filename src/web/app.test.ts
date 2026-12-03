@@ -18,7 +18,7 @@ test('refresh invalidates folded details and replaces an expanded free question 
   const root = dom.window.document.querySelector<HTMLElement>('#root')!
   const board: Board = {
     items: [item({ hostId: 'rho', number: 14, questionId: 'q' })],
-    hosts: [{ id: 'rho', name: 'Rho', reachable: true }],
+    hosts: [{ id: 'rho', name: 'Rho', reachable: true, completeBots: ['Cofounder'] }],
     selectedHosts: ['rho'],
     failures: [{ hostId: 'rho', bot: 'Other', reason: '500 item limit' }],
     loadedAt: 1,
@@ -90,5 +90,114 @@ test('refresh invalidates folded details and replaces an expanded free question 
     Reflect.deleteProperty(globalThis, 'window')
     Reflect.deleteProperty(globalThis, 'document')
     Reflect.deleteProperty(globalThis, 'orca')
+  }
+})
+
+test('late detail results cannot replace later reads and failed background reads preserve the focused draft', async () => {
+  setLanguage('en')
+  const dom = new JSDOM('<main></main>')
+  const root = dom.window.document.querySelector('main')!
+  const board: Board = {
+    items: [item({ number: 14, questionId: 'q' })],
+    hosts: [{ id: 'local', name: 'SRP', reachable: true, completeBots: ['Cofounder'] }],
+    selectedHosts: ['local'],
+    failures: [],
+    discoveryError: 'Discovery offline.',
+    avatars: {},
+    snoozedHere: [],
+    loadedAt: Date.now()
+  }
+  const reads: { ok: (body: string) => void; fail: () => void }[] = []
+  const api = {
+    host: { call: async () => ({ value: null }) },
+    plugin: {
+      on: () => ({ dispose() {} }),
+      request: async (name: string) => {
+        if (name === 'board.load') return { ...board }
+        assert.equal(name, 'item.show')
+        return new Promise((resolve, reject) =>
+          reads.push({
+            ok: (explanation) =>
+              resolve({
+                questionEventId: 'q',
+                explanation,
+                decisions: [{ question: 'Decide', replies: [] }],
+                history: [],
+                moreDecisions: 0,
+                description: null
+              }),
+            fail: () => reject(new Error('Detail offline'))
+          })
+        )
+      }
+    }
+  }
+  Object.assign(globalThis, { document: dom.window.document, window: dom.window, orca: api })
+  const click = (selector: string) => root.querySelector<HTMLButtonElement>(selector)!.click()
+  const refresh = () => click('button.icon-button[aria-busy]')
+  // The bundled Preact scheduler flushes passive effects after 100 ms without browser animation frames.
+  const tick = () => new Promise((resolve) => setTimeout(resolve, 130))
+  try {
+    render(html`<${App} />`, root)
+    await until(() => !!root.querySelector('button.item'))
+    assert.ok(!root.textContent?.includes('Discovery offline.'))
+    board.selectedHosts.push('rho')
+    board.failures = [
+      { wholeHost: true, hostId: 'rho', bot: 'Rho', reason: 'unavailable' },
+      { hostId: 'local', bot: 'Other', reason: 'truncated' }
+    ]
+    click('button.item')
+    await until(() => reads.length === 1 && !!root.querySelector('button.item[aria-expanded="true"]'))
+    await tick()
+    refresh()
+    await until(() => reads.length === 2)
+    await tick()
+    reads[1].ok('Current body')
+    await tick()
+    assert.ok(root.querySelector('input.own'))
+    assert.match(root.textContent!, /Server Rho: unavailable/)
+    assert.match(root.textContent!, /Other: truncated/)
+    assert.ok(!root.textContent!.includes('Server Other'))
+    assert.match(root.textContent!, /Discovery offline\./)
+    // The first, foreground read fails after its replacement succeeded.
+    reads[0].fail()
+    await tick()
+    assert.match(root.textContent!, /Current body/)
+    const input = root.querySelector<HTMLInputElement>('input.own')!
+    input.focus()
+    input.value = 'my draft'
+    input.dispatchEvent(new dom.window.Event('input', { bubbles: true }))
+    refresh()
+    await until(() => reads.length === 3)
+    reads[2].fail()
+    await tick()
+    assert.equal(root.querySelector('input.own'), input)
+    assert.equal(dom.window.document.activeElement, input)
+    assert.equal(input.value, 'my draft')
+    assert.match(root.textContent!, /Current body/)
+    assert.ok(!root.textContent!.includes('Detail offline'))
+    refresh()
+    await until(() => reads.length === 4)
+    refresh()
+    await until(() => reads.length === 5)
+    reads[3].ok('Superseded body')
+    await tick()
+    assert.match(root.textContent!, /Current body/)
+    reads[4].ok('Latest body')
+    await until(() => !!root.textContent?.includes('Latest body'))
+    assert.equal(input.value, 'my draft')
+    click('button.item')
+    await until(() => !root.querySelector('.detail'))
+    refresh()
+    await tick()
+    click('button.item')
+    await until(() => reads.length === 6)
+    reads[5].fail()
+    await until(() => !!root.querySelector('.detail [role="alert"]'))
+    assert.match(root.querySelector('.detail [role="alert"]')!.textContent!, /Detail offline/)
+  } finally {
+    render(html`<span />`, root)
+    dom.window.close()
+    for (const key of ['window', 'document', 'orca']) Reflect.deleteProperty(globalThis, key)
   }
 })

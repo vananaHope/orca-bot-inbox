@@ -1,7 +1,14 @@
 // The panel <-> worker contract, declared once: src/panel.tsx and src/worker.ts both read it.
 export type ItemStatus = 'needs_you' | 'in_progress' | 'waiting' | 'planned'
 
-export type HostInfo = { id: string; name: string; reachable?: boolean; error?: string }
+export type HostInfo = {
+  id: string
+  name: string
+  reachable?: boolean
+  error?: string
+  /** Bots whose latest item list was read to the end, including bots with no open items. */
+  completeBots?: string[]
+}
 /** Only the local host accepts panel answers. Remote items are read-only and open in the bot home. */
 export type ItemIdentity = { hostId: string; hostName: string; key: string }
 

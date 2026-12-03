@@ -2,7 +2,7 @@ import { assert, test } from 'orca/testing'
 import type { Board, LinkedPr } from '../protocol'
 import { DAY, NOW, inLanguage, item } from '../test-fixtures'
 import {
-  buildView,
+  buildView as buildCurrentView,
   DEFAULT_OPEN,
   isDetailFresh,
   moreLabel,
@@ -22,6 +22,7 @@ const board = (items: Board['items'], avatars: Board['avatars'] = {}): Board => 
   selectedHosts: ['local'],
   snoozedHere: []
 })
+const buildView = (data: Board, choices: Parameters<typeof buildCurrentView>[1]) => buildCurrentView(data, choices, NOW)
 const chosen = { bot: null, open: DEFAULT_OPEN, uncapped: [] }
 
 const sample = board(

@@ -1,10 +1,10 @@
 import { assert, test, mountWorker, mockHost, hostError } from 'orca/testing'
 import type { OrcaWorkerApi } from 'orca/worker'
-import activate, { loadHost } from './worker'
+import activate, { loadHost, waitingOnYou } from './worker'
 import { CommandError } from './server/exec'
 import { hostPoller, serialQueue } from './server/polling'
 import { item } from './test-fixtures'
-import { buildView, seedSeen, readSeen } from './web/view'
+import { botSeenKey, buildView, seedSeen, readSeen } from './web/view'
 import type { Board } from './protocol'
 
 const remote = 'rho'
@@ -759,6 +759,8 @@ test('remote open distinguishes omitted hosts, permissions and connection refusa
   for (const [code, message, want] of [
     ['consent_required', 'Restricted', 'permission'],
     ['action_failed', 'Permission denied', 'permission'],
+    ['action_failed', 'Accès refusé', 'permission'],
+    ['action_failed', 'acces refuse', 'permission'],
     ['unavailable', 'ECONNREFUSED: connection refused', 'cli_error']
   ]) {
     host.respond('workspace.open', () => {
@@ -828,4 +830,247 @@ test('an arrival is delivered even when selection changes while its status-bar u
   const notes = host.callsOf('notifications.show') as { body: string }[]
   assert.equal(notes.length, 1)
   assert.match(notes[0]!.body, /^15 /)
+})
+
+test('initial failures and truncation seed only on the first complete bot read, including an empty healthy bot', async () => {
+  for (const id of ['local', remote])
+    for (const initial of ['failed', 'capped']) {
+      const f = fixture(),
+        run = f.runner
+      let phase = initial,
+        hadNew = false
+      f.runner = async (args, ...rest) => {
+        if (args[0] === 'bot' && args[1] === 'list')
+          return envelope({ bots: [{ name: 'Empty' }, { name: 'Recovering' }] })
+        const bot = argsFor(args, 'bot')
+        if (!bot) return run(args, ...rest)
+        if (bot === 'Recovering' && phase === 'failed') throw new Error('offline')
+        const capped = bot === 'Recovering' && phase === 'capped'
+        const numbers =
+          bot === 'Recovering' ? (capped ? [100] : hadNew ? [100, 101, 102] : [100, 101]) : hadNew ? [44] : []
+        return envelope({
+          items: numbers.map((number) => ({
+            number,
+            status: 'needs_you',
+            createdAt: 1,
+            title: 'Decision',
+            question: { eventId: 'q' }
+          })),
+          nextCursor: capped ? 'more' : null
+        })
+      }
+      const { worker, host } = await harness(f, (api) => {
+        const get = api.storage.get
+        api.storage.get = async (key) => (key === 'selectedHosts' ? [id] : get(key))
+      })
+      const read = () => worker.request('hosts.select', { hostIds: [id] })
+      const first = await read()
+      let seen = seedSeen(first, {})
+      assert.equal(seen[botSeenKey(id, 'Recovering')], undefined)
+      phase = 'healthy'
+      const recovered = await read()
+      seen = seedSeen(recovered, seen)
+      assert.equal(seen[botSeenKey(id, 'Recovering')], '1')
+      for (const row of recovered.items) assert.equal(seen[row.key], 'q')
+      assert.equal(host.callsOf('notifications.show').length, 0)
+      phase = 'failed'
+      seen = seedSeen(await read(), seen)
+      hadNew = true
+      phase = 'healthy'
+      const final = await read()
+      seen = seedSeen(final, seen)
+      assert.deepEqual(
+        final.items
+          .filter((row) => seen[row.key] !== 'q')
+          .map((row) => row.number)
+          .sort((a, b) => a - b),
+        [44, 102]
+      )
+      const notes = host.callsOf('notifications.show') as { title: string }[]
+      assert.equal(notes.length, 1)
+      assert.match(notes[0].title, /2 new items/)
+    }
+})
+
+test('two simultaneous board reads share one local CLI read in the same generation', async () => {
+  const f = fixture(),
+    run = f.runner,
+    started = gate(),
+    finish = gate()
+  let count = 0
+  f.runner = async (args, ...rest) => {
+    if (args[0] === 'bot' && args[1] === 'list') {
+      count++
+      started.release()
+      await finish.promise
+    }
+    return run(args, ...rest)
+  }
+  const { worker } = await harness(f)
+  await started.promise
+  const reads = [worker.request('board.load'), worker.request('board.load', { refresh: true })]
+  await settle()
+  finish.release()
+  await Promise.all(reads)
+  assert.equal(count, 1)
+})
+
+test('a cancelled generation waiting for the previous transport never launches its remote CLI', async () => {
+  const f = fixture(),
+    run = f.runner,
+    started = gate(),
+    finish = gate()
+  let remoteCalls = 0
+  f.runner = async (args, ...rest) => {
+    if (args[1] === 'list' && argsFor(args, 'environment') === remote) {
+      remoteCalls++
+      started.release()
+      await finish.promise
+    }
+    return run(args, ...rest)
+  }
+  const { worker, host } = await harness(f)
+  const choose = (id: string) => worker.request('hosts.select', { hostIds: [id] })
+  const old = choose(remote)
+  await started.promise
+  await choose('local')
+  const queued = choose(remote)
+  await settle()
+  assert.deepEqual(host.data().storage.selectedHosts, [remote])
+  await choose('local')
+  finish.release()
+  await Promise.all([old, queued])
+  assert.equal(remoteCalls, 1)
+})
+
+test('an invalid request during remote validation cannot cancel that valid choice', async () => {
+  const f = fixture(),
+    started = gate(),
+    finish = gate()
+  f.state.discovery = async () => {
+    started.release()
+    await finish.promise
+  }
+  const { worker } = await harness(f)
+  const valid = worker.request('hosts.select', { hostIds: [remote] })
+  await started.promise
+  const invalid = assert.rejects(worker.request('hosts.select', { hostIds: ['unknown'] }))
+  await settle()
+  finish.release()
+  await invalid
+  assert.deepEqual((await valid).selectedHosts, [remote])
+})
+
+test('local-only counts ignore discovery outages and report a failed local read first', async () => {
+  const f = fixture()
+  f.state.localNumbers = []
+  f.state.discovery = async () => {
+    throw new Error('directory down')
+  }
+  const { worker, host, poll } = await harness(f)
+  await worker.request('board.load')
+  await settle()
+  const status = () => host.callsOf('statusBar.update').at(-1) as { text: string; tooltip: string }
+  assert.equal(status().text, 'Bots 0')
+  assert.match(status().tooltip, /nothing needs you$/)
+  f.state.localOffline = true
+  await poll()
+  assert.equal(status().text, 'Bots !')
+  assert.match(status().tooltip, /local offline/)
+})
+
+test('status distinguishes a whole host from a bot and keeps discovery diagnostics on their own line', async () => {
+  const f = fixture(),
+    run = f.runner
+  let botError = false
+  f.runner = async (args, ...rest) => {
+    if (botError && argsFor(args, 'bot') === 'CEO' && !argsFor(args, 'environment')) throw new Error('bot error')
+    return run(args, ...rest)
+  }
+  const { worker, host } = await harness(f)
+  const choose = () => worker.request('hosts.select', { hostIds: ['local', remote] })
+  await choose()
+  f.state.beforeRemote = async () => {
+    throw new Error('connection')
+  }
+  f.state.discovery = async () => {
+    throw new Error('directory down')
+  }
+  botError = true
+  await choose()
+  const line = host.callsOf('statusBar.update').at(-1) as { tooltip: string }
+  assert.match(line.tooltip, /Server Rho/)
+  assert.match(line.tooltip, /CEO/)
+  assert.ok(!line.tooltip.includes('Server CEO'))
+  assert.match(line.tooltip, /\nCould not refresh the list of Orca servers \(directory down\)\.$/)
+  f.state.localOffline = true
+  await choose()
+  const failed = host.callsOf('statusBar.update').at(-1) as { text: string; tooltip: string }
+  assert.equal(failed.text, 'Bots !')
+  assert.match(failed.tooltip, /local offline/)
+})
+
+test('a saved receipt still blocks resend during a read outage, and the same item accepts its next question', async () => {
+  const f = fixture(),
+    run = f.runner
+  let question = 'q',
+    fail = false
+  f.runner = async (args, ...rest) =>
+    args[2] === 'show'
+      ? envelope({ item: { status: 'needs_you', owner: { name: 'CEO' }, question: { eventId: question } } })
+      : run(args, ...rest)
+  const { worker } = await harness(f, (api) => {
+    const get = api.storage.get
+    api.storage.get = async (key) => {
+      if (fail && key === 'answers') throw new Error('temporary')
+      return get(key)
+    }
+  })
+  await worker.request('board.load')
+  assert.equal((await worker.request('item.answer', answer)).sent, true)
+  fail = true
+  assert.equal((await worker.request('item.answer', answer)).sent, false)
+  assert.equal(f.state.calls.filter((args) => args[1] === 'send').length, 1)
+  question = 'q2'
+  assert.equal((await worker.request('item.answer', { ...answer, expectedQuestionEventId: question })).sent, true)
+})
+
+test('remote-only seen storage seeds local on first selection', async () => {
+  const f = fixture(),
+    { worker } = await harness(f)
+  const remoteSeen = seedSeen(await worker.request('hosts.select', { hostIds: [remote] }), {})
+  const restored = readSeen(remoteSeen)
+  assert.equal(restored['seen-host:local:seeded'], undefined)
+  assert.equal(seedSeen(await worker.request('hosts.select', { hostIds: ['local'] }), restored)['14'], 'q')
+})
+
+test('storage-only publication evaluates Orca snooze expiry at the current time on both sides', async () => {
+  const f = fixture(),
+    run = f.runner
+  const deadline = Date.now() + 120000
+  f.runner = async (args, ...rest) => {
+    if (args[2] === 'list')
+      return envelope({
+        items: [{ number: 14, status: 'needs_you', title: 'Decision', snoozedUntil: deadline, createdAt: 1 }]
+      })
+    return run(args, ...rest)
+  }
+  const { worker } = await harness(f)
+  const before = await worker.request('board.load')
+  assert.equal(before.items[0].snoozedUntil, deadline)
+  const now = Date.now
+  try {
+    Date.now = () => deadline + 1
+    const after = await worker.request('item.snooze', { number: 15, until: null })
+    assert.equal(after.loadedAt, before.loadedAt)
+    assert.equal(waitingOnYou(after, Date.now()).length, 1)
+    const view = buildView(after, { bot: null, open: [], uncapped: [] })
+    assert.deepEqual(
+      view.groups.map((g) => g.status),
+      ['needs_you']
+    )
+    assert.equal(view.bots[0].needsYou, 1)
+  } finally {
+    Date.now = now
+  }
 })

@@ -172,7 +172,13 @@ async function readItems(host: HostInfo, runner: Runner, avatars: Avatars, expir
       )
     )
   }
-  return { items, failures, avatars: host.id === 'local' ? await avatars(names).catch(() => ({})) : {} }
+  const incomplete = new Set(failures.map((failure) => failure.bot))
+  return {
+    items,
+    failures,
+    completeBots: names.filter((name) => !incomplete.has(name)),
+    avatars: host.id === 'local' ? await avatars(names).catch(() => ({})) : {}
+  }
 }
 
 export async function showItem(runner: Runner, number: number, host = LOCAL): Promise<ItemDetail> {
@@ -271,7 +277,7 @@ export type OpenChatResult = {
 
 const normalizeSessionId = (id: string) => id.replace(/^chat:/, '').replace(/^orca_session_id:/, '')
 
-const PERMISSION_ERROR = /permission|denied|forbidden|unauthori|fenced|consent/i
+const PERMISSION_ERROR = /permission|denied|forbidden|unauthori|acc[èe]s refus[ée]|fenced|consent/i
 const CLOSED_CHAT_CODE = /^(?:chat_closed|chat_not_found)$/i
 const CLOSED_CHAT_MESSAGE =
   /\b(?:has no open chat|no open chat|unknown chat|closed chat|archived chat)\b|\bchat\s+(?:is\s+)?(?:closed|archived|not open|not found|no longer open)\b|\bcannot\s+(?:re)?open\s+(?:a\s+)?closed\s+chat\b/i
@@ -408,7 +414,8 @@ export function waitingOnYou(board: Board, now: number): BotItem[] {
 /** The status bar item: a count you can read at a glance, coloured only when something waits. */
 export function attentionLine(
   waiting: readonly BotItem[],
-  unread: readonly string[] = []
+  unread: readonly string[] = [],
+  discoveryError?: string
 ): {
   text: string
   tone: 'neutral' | 'warning'
@@ -416,8 +423,11 @@ export function attentionLine(
 } {
   const bots = new Set(waiting.map(botKey)).size
   // a bot that could not be read may hold more: the count says it is a floor
-  const partial = unread.length ? '+' : ''
-  const missing = unread.length ? `\n${t().unreadable(unread)}` : ''
+  const missing = [unread.length ? t().unreadable(unread) : '', discoveryError]
+    .filter(Boolean)
+    .map((line) => '\n' + line)
+    .join('')
+  const partial = missing ? '+' : ''
   if (!waiting.length)
     return {
       text: `Bots 0${partial}`,
@@ -503,18 +513,19 @@ export default function activate(
   let shown = ''
   let shownStatus = ''
   const answering = new Set<string>()
-  const known = new Map<string, Map<number, string>>()
+  const known = new Map<string, { items: Map<number, string>; bots: Set<string> }>()
   const write = serialQueue()
 
   // Retain confirmed deliveries until a successful read/merge/write can persist them.
   const unpersisted: Answered = {}
+  let savedAnswers: Answered = {}
   async function storedAnswers(): Promise<Answered> {
     const stored = await orca.storage.get(ANSWERS_KEY)
     return stored && typeof stored === 'object' && !Array.isArray(stored) ? (stored as Answered) : {}
   }
 
   async function answered(): Promise<Answered> {
-    const stored = await storedAnswers().catch(() => ({}))
+    const stored = await storedAnswers().catch(() => savedAnswers)
     return { ...stored, ...unpersisted }
   }
 
@@ -536,19 +547,25 @@ export default function activate(
       const prior = known.get(host.id)
       const own = waiting.filter((i) => i.hostId === host.id)
       const failures = board.failures.filter((f) => f.hostId === host.id)
-      newItems.push(...arrivals(prior ?? null, own))
-      known.set(host.id, nextKnown(prior ?? null, own, failures))
+      const bots = prior?.bots ?? new Set<string>()
+      newItems.push(...arrivals(prior?.items ?? null, own).filter((item) => bots.has(item.bot)))
+      for (const bot of host.completeBots ?? []) bots.add(bot)
+      known.set(host.id, { bots, items: nextKnown(prior?.items ?? null, own, failures) })
     }
     const unread = board.failures.map((f) => (f.wholeHost ? t().hostLabel(f.bot) : f.bot))
     for (const id of board.selectedHosts) {
       const host = board.hosts.find((h) => h.id === id)
       if (host?.reachable === undefined) unread.push(t().hostLabel(host?.name ?? id))
     }
-    if (board.discoveryError) unread.push(board.discoveryError)
+    const discoveryError = board.selectedHosts.some((id) => id !== 'local') ? board.discoveryError : undefined
     const allUnavailable = board.selectedHosts.every((id) => !board.hosts.find((h) => h.id === id)?.reachable)
     const line = allUnavailable
-      ? failedLine(board.discoveryError ?? board.failures.map((f) => f.reason).join(', '))
-      : attentionLine(waiting, unread)
+      ? failedLine(
+          board.failures.find((f) => f.hostId === 'local')?.reason ??
+            discoveryError ??
+            board.failures.map((f) => f.reason).join(', ')
+        )
+      : attentionLine(waiting, unread, discoveryError)
     const print = fingerprint(board)
     if (print !== shown) {
       shown = print
@@ -663,6 +680,7 @@ export default function activate(
           sent[key] = unpersisted[key]
           try {
             await orca.storage.set(ANSWERS_KEY, sent)
+            savedAnswers = sent
             for (const persisted of Object.keys(unpersisted)) delete unpersisted[persisted]
           } catch (error) {
             orca.log(messageOf(error))
@@ -688,7 +706,7 @@ export default function activate(
       if (until === null || until <= now) {
         delete kept[key]
         // brought back by hand, it is no news: only a snooze reaching its day notifies
-        known.get(host.id)?.set(number, latest?.items.find((i) => i.key === key)?.bot ?? '')
+        known.get(host.id)?.items.set(number, latest?.items.find((i) => i.key === key)?.bot ?? '')
       } else kept[key] = until
       await orca.storage.set(SNOOZES_KEY, kept)
     })
