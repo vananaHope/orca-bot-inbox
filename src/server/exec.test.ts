@@ -1,5 +1,9 @@
 import { assert, test } from 'orca/testing'
-import { buildEnv, CommandError, commandFailure, parseJsonErrorEnvelope, resolveCommand } from './exec'
+import { execFile } from 'node:child_process'
+import { mkdtemp, readFile, unlink, rmdir } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { run, runWindows, buildEnv, CommandError, commandFailure, parseJsonErrorEnvelope, resolveCommand } from './exec'
 
 test('on Windows, prefers LOCALAPPDATA orca.exe and skips POSIX scripts and .cmd shims', () => {
   const files = new Set([
@@ -165,4 +169,111 @@ test('commandFailure preserves stdout JSON error envelopes when stderr is empty'
 
   assert.deepEqual(parseJsonErrorEnvelope('{"error":"plain failure"}'), { message: 'plain failure' })
   assert.equal(parseJsonErrorEnvelope('not json'), null)
+})
+
+test('Windows execution passes the timeout to execFile and kills its entire tree for timeout and abort', async () => {
+  for (const abort of [false, true]) {
+    const controller = new AbortController()
+    const child = { pid: 4321, exitCode: null, signalCode: null, kill: () => true }
+    const calls: { file: string; args: string[]; options: { timeout: number; windowsHide: boolean } }[] = []
+    let ended!: (error: Error) => void
+    const execute = (
+      file: string,
+      args: string[],
+      options: { timeout: number; windowsHide: boolean },
+      cb: (error: Error | null, stdout: string, stderr: string) => void
+    ) => {
+      calls.push({ file, args, options })
+      if (calls.length === 1) ended = (error) => cb(error, '', '')
+      else
+        queueMicrotask(() => {
+          cb(null, '', '')
+          ended(Object.assign(new Error('timeout'), { killed: true }))
+        })
+      return child
+    }
+    const result = runWindows(
+      'orca.exe',
+      ['bot', 'list'],
+      undefined,
+      8000,
+      controller.signal,
+      execute as unknown as typeof execFile
+    )
+    assert.equal(calls[0]!.options.timeout, 8000)
+    if (abort) controller.abort()
+    else child.kill()
+    await assert.rejects(result)
+    assert.match(calls[1]!.file, /powershell\.exe$/i)
+    assert.match(calls[1]!.args.at(-1)!, /taskkill\.exe" \/PID \$rootId \/T \/F/)
+    assert.match(calls[1]!.args.at(-1)!, /WaitForExit\(\)/)
+    assert.equal((calls[1]!.options as { env?: NodeJS.ProcessEnv }).env?.ORCA_INBOX_CHILD_PID, '4321')
+    assert.equal(calls[1]!.options.windowsHide, true)
+  }
+})
+
+test('Windows falls back to a hidden native tree kill when PowerShell is unavailable', async () => {
+  const controller = new AbortController()
+  const child = { pid: 901, exitCode: null, signalCode: null, kill: () => true }
+  const calls: { file: string; args: string[]; options: { windowsHide: boolean } }[] = []
+  let exit!: () => void
+  const execute = (
+    file: string,
+    args: string[],
+    options: { windowsHide: boolean },
+    callback: (error: Error | null, stdout: string, stderr: string) => void
+  ) => {
+    calls.push({ file, args, options })
+    if (calls.length === 1) exit = () => callback(new Error('exited'), '', '')
+    else if (calls.length === 2) queueMicrotask(() => callback(new Error('PowerShell unavailable'), '', ''))
+    else
+      queueMicrotask(() => {
+        callback(null, '', '')
+        exit()
+      })
+    return child
+  }
+  const result = runWindows('orca.exe', [], undefined, 8000, controller.signal, execute as unknown as typeof execFile)
+  controller.abort()
+  await assert.rejects(result, (error) => error instanceof Error && error.name === 'AbortError')
+  assert.match(calls[2]!.file, /taskkill\.exe$/i)
+  assert.deepEqual(calls[2]!.args, ['/PID', '901', '/T', '/F'])
+  assert.equal(calls[2]!.options.windowsHide, true)
+})
+
+test('a real CLI timeout and an explicit abort both reap a spawned descendant', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'orca-inbox-tree-'))
+  const marker = join(dir, 'child.pid')
+  // The fixture also exits on its own if a regression leaves a process behind.
+  const fixture =
+    "const child=require('node:child_process').spawn(process.execPath,['-e','setTimeout(()=>{},10000)'],{stdio:'ignore',windowsHide:true});require('node:fs').writeFileSync(process.argv[1],String(child.pid));setTimeout(()=>{},10000)"
+  try {
+    for (const abort of [false, true]) {
+      const controller = new AbortController()
+      const result = assert.rejects(
+        run('node', ['-e', fixture, marker], undefined, abort ? 8000 : 1800, controller.signal)
+      )
+      let pid = 0
+      const end = Date.now() + 3000
+      while (!pid && Date.now() < end) {
+        pid = Number(await readFile(marker, 'utf8').catch(() => ''))
+        if (!pid) await new Promise((resolve) => setTimeout(resolve, 15))
+      }
+      assert.ok(pid > 0)
+      if (abort) controller.abort()
+      await result
+      // A Linux container's PID 1 may leave an exited orphan in the process table as a zombie.
+      const stat = process.platform === 'linux' ? await readFile(`/proc/${pid}/stat`, 'utf8').catch(() => '') : ''
+      if (!/\) Z /.test(stat)) {
+        assert.throws(
+          () => process.kill(pid, 0),
+          (error) => (error as NodeJS.ErrnoException).code === 'ESRCH'
+        )
+      }
+      await unlink(marker)
+    }
+  } finally {
+    await unlink(marker).catch(() => undefined)
+    await rmdir(dir)
+  }
 })

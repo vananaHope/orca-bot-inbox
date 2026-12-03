@@ -184,20 +184,30 @@ export function snoozeChoices(now: number): { label: string; until: number; name
 
 export const seenValue = (item: BotItem) => item.questionId ?? `${item.status}:${item.createdAt}`
 
+export function readSeen(value: unknown): Record<string, string> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {}
+  // Even an empty legacy object belongs to an existing local inbox.
+  return { 'seen-host:local:seeded': '1', ...(value as Record<string, string>) }
+}
 /** Reserve non-item keys for host baselines. Legacy numeric entries already track the local baseline. */
 export function seedSeen(board: Board, seen: Record<string, string>) {
   const next = { ...seen }
   let changed = false
+  const selected = new Set(board.selectedHosts.map((id) => `seen-host:${id}:seeded`))
+  for (const marker of Object.keys(next)) {
+    if (
+      marker.startsWith('seen-host:') &&
+      marker.endsWith(':seeded') &&
+      next[marker] === '1' &&
+      !selected.has(marker)
+    ) {
+      next[marker] = 'inactive'
+      changed = true
+    }
+  }
   for (const host of board.hosts) {
     const marker = `seen-host:${host.id}:seeded`
-    if (!board.selectedHosts.includes(host.id)) {
-      if (next[marker] === '1') {
-        next[marker] = 'inactive'
-        changed = true
-      }
-      continue
-    }
-    if (next[marker] === '1' || !host.reachable || board.failures.some((f) => f.hostId === host.id)) continue
+    if (!selected.has(marker) || next[marker] === '1' || !host.reachable) continue
     if (next[marker] === 'inactive' || host.id !== 'local' || !Object.keys(seen).some((key) => /^\d+$/.test(key))) {
       for (const row of board.items)
         if (row.hostId === host.id && row.status === 'needs_you') next[row.key] = seenValue(row)

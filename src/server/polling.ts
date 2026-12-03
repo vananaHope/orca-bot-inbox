@@ -18,9 +18,9 @@ export function serialQueue() {
 
 /** A generation owns its in-flight reads. Only selection writes and short publications are serialized. */
 export function hostPoller(
-  storage: OrcaWorkerApi['storage'],
+  storage: Pick<OrcaWorkerApi['storage'], 'get' | 'set'>,
   discover: () => Promise<HostInfo[]>,
-  load: (host: HostInfo) => Promise<HostRead>,
+  load: (host: HostInfo, signal: AbortSignal) => Promise<HostRead>,
   publish: (board: Board, current: () => boolean) => Promise<void>,
   deselected: (id: string) => void,
   log: (error: unknown) => void
@@ -28,6 +28,9 @@ export function hostPoller(
   let catalog = [local]
   let selected = ['local']
   let generation = 0
+  let selectionTicket = 0
+  let generationController = new AbortController()
+  let loadedAt = 0
   let catalogAt = 0
   let discoveryError: string | undefined
   let discovering: Promise<void> | undefined
@@ -67,8 +70,20 @@ export function hostPoller(
     if (!host || (!cachedForStorage && Date.now() - catalogAt > CATALOG_TTL)) throw new Error(t().unknownHost)
     return host
   }
+  function matchesSelection(ids: string[]) {
+    return ids.length === selected.length && ids.every((id, i) => id === selected[i])
+  }
   function board(): Board {
+    const stale = discoveryError && Date.now() - catalogAt > CATALOG_TTL
+    const unavailable = selected.filter((id) => id !== 'local' && discoveryError && (stale || !snapshots.has(id)))
+    const failures: Board['failures'] = unavailable.map((id) => ({
+      hostId: id,
+      bot: catalog.find((h) => h.id === id)?.name ?? id,
+      wholeHost: true,
+      reason: discoveryError!
+    }))
     const hosts = catalog.map((host) => {
+      if (unavailable.includes(host.id)) return { ...host, reachable: false, error: discoveryError }
       const snapshot = snapshots.get(host.id)
       return snapshot
         ? {
@@ -78,7 +93,9 @@ export function hostPoller(
           }
         : host
     })
-    const active = selected.flatMap((id) => snapshots.get(id) ?? [])
+    for (const id of unavailable)
+      if (!hosts.some((h) => h.id === id)) hosts.push({ id, name: id, reachable: false, error: discoveryError })
+    const active = selected.filter((id) => !unavailable.includes(id)).flatMap((id) => snapshots.get(id) ?? [])
     return {
       hosts,
       selectedHosts: [...selected],
@@ -87,10 +104,10 @@ export function hostPoller(
           item.hostId === 'local' && item.hostName !== catalog[0]!.name ? { ...item, hostName: catalog[0]!.name } : item
         )
       ),
-      failures: active.flatMap((s) => s.failures),
+      failures: [...failures, ...active.flatMap((s) => s.failures)],
       avatars: snapshots.get('local')?.avatars ?? {},
       snoozedHere: [],
-      loadedAt: Date.now(),
+      loadedAt,
       ...(discoveryError && { discoveryError })
     }
   }
@@ -110,7 +127,7 @@ export function hostPoller(
     task = (async () => {
       let snapshot: Snapshot
       try {
-        snapshot = { ...(await load(host)), at: Date.now() }
+        snapshot = { ...(await load(host, generationController.signal)), at: Date.now() }
       } catch (failure) {
         if (version !== generation) return
         const previous = snapshots.get(host.id)
@@ -126,6 +143,7 @@ export function hostPoller(
         if (host.id === 'local' && selected.length === 1 && !previous?.at) throw failure
       }
       if (version !== generation) return
+      loadedAt = Date.now()
       snapshots.set(host.id, snapshot)
       await emit(version)
     })().finally(() => flights.delete(host.id))
@@ -133,22 +151,25 @@ export function hostPoller(
     return task
   }
   async function save(ids: string[]) {
-    await storage.set('selectedHosts', ids)
+    await storage.set('selectedHosts', ids).catch(() => undefined)
     for (const id of selected)
       if (!ids.includes(id)) {
         snapshots.delete(id)
         deselected(id)
       }
+    generationController.abort()
+    generationController = new AbortController()
     selected = ids
     generation++
     reads = new Map()
   }
-  async function refresh(waitForRemote = false): Promise<void> {
+  async function refresh(waitForRemote = false, forceDiscovery = false): Promise<void> {
     await initialized
     const version = generation
     const localRead = selected.includes('local') ? readHost(catalog[0]!, version) : undefined
     const remoteRead = (async () => {
-      await discovery()
+      const discoverNow = forceDiscovery || !catalogAt || Date.now() - catalogAt >= CATALOG_TTL || !!discoveryError
+      if (discoverNow) await discovery()
       if (version !== generation) return
       if (!discoveryError && selected.some((id) => !catalog.some((h) => h.id === id))) {
         const changed = await change(async () => {
@@ -165,7 +186,7 @@ export function hostPoller(
       if (version !== generation) return
       await Promise.all(remote.map((h) => readHost(h, version)))
       // Publish catalog-only changes even when no remote host is selected.
-      if (!remote.length && (!localRead || snapshots.has('local'))) await emit(version)
+      if (!remote.length && (!localRead || (discoverNow && snapshots.has('local')))) await emit(version)
     })()
     if (localRead && (!waitForRemote || selected.length === 1)) {
       void remoteRead.catch(log)
@@ -174,21 +195,22 @@ export function hostPoller(
   }
   async function select(hostIds: unknown) {
     await initialized
+    const ticket = ++selectionTicket
+    if (!Array.isArray(hostIds)) throw new Error(t().unknownHost)
+    const ids: string[] = []
+    for (const id of hostIds) {
+      if (typeof id !== 'string') throw new Error(t().unknownHost)
+      const host = await resolve(id)
+      if (!ids.includes(host.id)) ids.push(host.id)
+    }
     await change(async () => {
-      if (!Array.isArray(hostIds)) throw new Error(t().unknownHost)
-      const ids: string[] = []
-      for (const id of hostIds) {
-        if (typeof id !== 'string') throw new Error(t().unknownHost)
-        const host = await resolve(id)
-        if (!ids.includes(host.id)) ids.push(host.id)
-      }
-      await save(ids.length ? ids : ['local'])
+      if (ticket === selectionTicket) await save(ids.length ? ids : ['local'])
     })
-    await refresh(true)
+    if (ticket === selectionTicket) await refresh(true, true)
   }
   function completeAt(id: string) {
     const snapshot = snapshots.get(id)
     return snapshot && !snapshot.failures.length ? snapshot.at : 0
   }
-  return { refresh, select, resolve, emit, completeAt, board }
+  return { refresh, select, resolve, emit, completeAt, board, matchesSelection }
 }

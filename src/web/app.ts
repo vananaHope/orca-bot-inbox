@@ -11,6 +11,7 @@ import {
   buildView,
   DEFAULT_OPEN,
   isDetailFresh,
+  readSeen,
   seedSeen,
   seenValue,
   isSnoozed,
@@ -570,7 +571,7 @@ function Detail({
     ${
       asks
         ? null
-        : html`${actions}${
+        : html`${actions}${sentNote}${
             openNote
               ? html`<p class=${openNote.error ? 'note error' : 'note muted'} role="status">${openNote.text}</p>`
               : null
@@ -900,17 +901,23 @@ export function App() {
   const retry = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
 
   /** A worker that restarts (an update, a reload) drops the first read: retried a few times, quickly. */
-  async function refresh(attempt = 0): Promise<void> {
+  async function refresh(attempt = 0, force = false): Promise<void> {
     setLoading(true)
     let retrying = false
     try {
-      setBoard(await orca.plugin.request('board.load', undefined, { timeoutMs: 45_000 }))
+      const next = await orca.plugin.request('board.load', force ? { refresh: true } : undefined, { timeoutMs: 45_000 })
+      const key = latest.current.expanded
+      const current = next.items.find((item) => item.key === key)
+      detailReads.current.clear()
+      setDetails((all) => (key && current && all[key] ? { [key]: all[key] } : {}))
+      setBoard(next)
+      if (current) void loadDetail(current, true)
 
       setError(null)
     } catch (failure) {
       if (attempt < FIRST_READ_RETRIES) {
         retrying = true
-        retry.current = setTimeout(() => void refresh(attempt + 1), RETRY_AFTER_MS)
+        retry.current = setTimeout(() => void refresh(attempt + 1, force), RETRY_AFTER_MS)
         return
       }
       setError(failure instanceof Error ? failure.message : String(failure))
@@ -941,7 +948,7 @@ export function App() {
     orca.host
       .call('storage.get', { key: SEEN_KEY })
       .then(({ value }) => {
-        setSeen(value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, string>) : {})
+        setSeen(readSeen(value))
       })
       .catch(() => undefined)
   }, [])
@@ -1014,12 +1021,14 @@ export function App() {
   }
 
   const detailReads = useRef(new Map<string, { question: string | null }>())
-  async function loadDetail(item: BotItem): Promise<void> {
+  async function loadDetail(item: BotItem, background = false): Promise<void> {
     const reads = detailReads.current
     if (reads.get(item.key)?.question === item.questionId) return
     const token = { question: item.questionId }
     reads.set(item.key, token)
-    setDetails((all) => ({ ...all, [item.key]: { status: 'loading' } }))
+    setDetails((all) =>
+      background && all[item.key]?.status === 'ready' ? all : { ...all, [item.key]: { status: 'loading' } }
+    )
     try {
       const detail = await orca.plugin.request('item.show', { number: item.number, hostId: item.hostId })
       if (reads.get(item.key) === token) setDetails((all) => ({ ...all, [item.key]: { status: 'ready', detail } }))
@@ -1207,7 +1216,7 @@ export function App() {
     title=${strings.refresh}
     aria-disabled=${loading}
     aria-busy=${loading}
-    onClick=${() => !loading && void refresh(FIRST_READ_RETRIES)}
+    onClick=${() => !loading && void refresh(FIRST_READ_RETRIES, true)}
   >
     <${Icon} name="refresh" spin=${loading} />
   </button>`
@@ -1277,7 +1286,7 @@ export function App() {
       board.failures.length || board.discoveryError
         ? html`<div class="notice" role="status">
             <strong>${strings.partial}</strong
-            >${board.discoveryError && html`<div>${board.discoveryError}</div>`}${board.failures.map((failure) => html`<div>${strings.failure(failure.bot, failure.reason)}</div>`)}
+            >${board.discoveryError && html`<div>${board.discoveryError}</div>`}${board.failures.map((failure) => html`<div>${strings.failure(failure.wholeHost ? t().hostLabel(failure.bot) : failure.bot, failure.reason)}</div>`)}
           </div>`
         : null
     }

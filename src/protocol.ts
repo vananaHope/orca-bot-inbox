@@ -87,7 +87,7 @@ declare module 'orca' {
   interface PluginRequests {
     /** Save the host selection and return a freshly polled board. */
     'hosts.select': { input: { hostIds: string[] }; output: Board }
-    'board.load': { output: Board }
+    'board.load': { input: { refresh?: boolean } | undefined; output: Board }
     /** One item's full content, as `orca bot item show` gives it. */
     'item.show': { input: { hostId?: string; number: number }; output: ItemDetail }
     /** Shows the bot's chat or workspace, where the person answers. */

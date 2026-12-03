@@ -1,6 +1,6 @@
 // Pure logic shared by the worker (reading the CLI's JSON) and the panel (grouping and sorting).
 import type { BotItem, Deadline, ItemStatus, LinkedPr } from './protocol'
-import { language, t, type RelativeDay } from './i18n.ts'
+import { t, type RelativeDay } from './i18n.ts'
 
 /** The open statuses, in the order the panel shows their groups. */
 export const STATUSES: readonly ItemStatus[] = ['needs_you', 'in_progress', 'waiting', 'planned']
@@ -285,12 +285,6 @@ export function compareItems(a: BotItem, b: BotItem): number {
   return a.createdAt - b.createdAt || a.number - b.number || a.key.localeCompare(b.key)
 }
 
-export type Filters = { bot: string | null }
-
-export function applyFilters(items: readonly BotItem[], filters: Filters): BotItem[] {
-  return items.filter((item) => filters.bot === null || item.bot === filters.bot)
-}
-
 export type Group = { status: ItemStatus; label: string; items: BotItem[] }
 
 /** Non-empty groups in their fixed order, each sorted by `compareItems`. */
@@ -333,11 +327,4 @@ export function shorten(text: string, max: number): string {
 export function whenLabel(since: number, now: number): string {
   if (now - since < 7 * DAY) return ageLabel(since, now)
   return t().shortDate(since)
-}
-
-/** Distinct values for a filter, in the alphabetical order of the language in use. */
-export function choices(values: readonly (string | null)[]): string[] {
-  return [...new Set(values.filter((value): value is string => value !== null))].sort((a, b) =>
-    a.localeCompare(b, language())
-  )
 }

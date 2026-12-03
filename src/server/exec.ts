@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import { statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { posix, win32 } from 'node:path'
@@ -177,7 +177,7 @@ export function parseJsonErrorEnvelope(text: string): { code?: string; message?:
 /** Builds a structured CommandError preserving both stdout and stderr (including stdout JSON error envelopes). */
 export function commandFailure(
   command: string,
-  error: NodeJS.ErrnoException & { killed?: boolean },
+  error: Error & { code?: number | string | null; killed?: boolean },
   stdout: string,
   stderr: string,
   timeoutMs: number
@@ -207,32 +207,180 @@ export function commandFailure(
   })
 }
 
-/** Runs a CLI and rejects with a structured CommandError preserving stderr and stdout JSON envelopes. */
-export function run(command: string, args: string[], input?: string, timeoutMs = 20_000): Promise<string> {
-  return new Promise((resolve, reject) => {
-    let executable: string
+const MAX_BUFFER = 16 * 1024 * 1024
+
+// taskkill may return several seconds before a terminating Electron process is signaled.
+// Hold process handles before killing the tree, so PID reuse cannot extend the wait.
+const reapWindowsTree = String.raw`
+$rootId = [int]$env:ORCA_INBOX_CHILD_PID
+try {
+  $root = [Diagnostics.Process]::GetProcessById($rootId)
+  $null = $root.Handle
+  if ($root.HasExited -or $root.StartTime.ToUniversalTime().Ticks -gt [DateTimeOffset]::FromUnixTimeMilliseconds([long]$env:ORCA_INBOX_CANCELLED_AT + 1).UtcDateTime.Ticks) { exit 0 }
+} catch { exit 0 }
+$handles = [Collections.Generic.List[Diagnostics.Process]]::new()
+$parents = [Collections.Generic.Queue[Diagnostics.Process]]::new()
+$visited = [Collections.Generic.HashSet[int]]::new()
+$null = $visited.Add($rootId)
+$parents.Enqueue($root)
+$processes = Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId -ErrorAction SilentlyContinue
+while ($parents.Count) {
+  $parent = $parents.Dequeue()
+  foreach ($entry in $processes) {
+    if ($entry.ParentProcessId -ne $parent.Id -or !$visited.Add($entry.ProcessId)) { continue }
     try {
-      executable = resolveCommand(command)
-    } catch (error) {
-      reject(error instanceof Error ? error : new CommandError(String(error)))
-      return
-    }
-    const child = execFile(
+      $childProcess = [Diagnostics.Process]::GetProcessById($entry.ProcessId)
+      $null = $childProcess.Handle
+      if ($childProcess.StartTime -lt $parent.StartTime) { $childProcess.Dispose(); continue }
+      $handles.Add($childProcess)
+      $parents.Enqueue($childProcess)
+    } catch { }
+  }
+}
+& "$env:SystemRoot\System32\taskkill.exe" /PID $rootId /T /F
+$killStatus = $LASTEXITCODE
+foreach ($childProcess in $handles) {
+  try { if ($killStatus -eq 0) { $childProcess.WaitForExit() } } finally { $childProcess.Dispose() }
+}
+exit $killStatus
+`
+
+/** Node's execFile timeout calls child.kill(). On Windows that must kill the tree while its root PID is still live. */
+export function runWindows(
+  executable: string,
+  args: string[],
+  input: string | undefined,
+  timeoutMs: number,
+  signal?: AbortSignal,
+  execute = execFile
+): Promise<string> {
+  return new Promise((resolve, reject) => {
+    signal?.throwIfAborted()
+    let cleanup: Promise<void> | undefined
+    const child = execute(
       executable,
       args,
-      {
-        timeout: timeoutMs,
-        maxBuffer: 16 * 1024 * 1024,
-        env: buildEnv(),
-        windowsHide: process.platform === 'win32'
-      },
-      (error, stdout, stderr) => {
-        if (!error) return resolve(stdout)
-        reject(
-          commandFailure(command, error as NodeJS.ErrnoException & { killed?: boolean }, stdout, stderr, timeoutMs)
-        )
+      { timeout: timeoutMs, maxBuffer: MAX_BUFFER, env: buildEnv(), windowsHide: true },
+      async (error, stdout, stderr) => {
+        signal?.removeEventListener('abort', abort)
+        await cleanup
+        if (signal?.aborted) return reject(signal.reason)
+        if (error) return reject(commandFailure(executable, error, stdout, stderr, timeoutMs))
+        resolve(stdout)
       }
     )
+    const killRoot = child.kill.bind(child)
+    child.kill = (sig) => {
+      if (!child.pid || child.exitCode !== null || child.signalCode !== null) return false
+      cleanup ??= new Promise<void>((done) => {
+        const system32 = win32.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32')
+        const pid = String(child.pid)
+        execute(
+          win32.join(system32, 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+          ['-NoProfile', '-NonInteractive', '-Command', reapWindowsTree],
+          {
+            windowsHide: true,
+            env: { ...process.env, ORCA_INBOX_CHILD_PID: pid, ORCA_INBOX_CANCELLED_AT: String(Date.now()) }
+          },
+          (error) => {
+            if (!error || child.exitCode !== null || child.signalCode !== null) return done()
+            // A host may disable PowerShell. Still request a tree kill before falling back to the launcher.
+            execute(
+              win32.join(system32, 'taskkill.exe'),
+              ['/PID', pid, '/T', '/F'],
+              { timeout: 5000, windowsHide: true },
+              (failure) => {
+                if (failure && child.exitCode === null && child.signalCode === null) killRoot(sig)
+                done()
+              }
+            )
+          }
+        )
+      })
+      return true
+    }
+    const abort = () => {
+      child.kill('SIGTERM')
+    }
+    signal?.addEventListener('abort', abort, { once: true })
     if (input !== undefined) child.stdin?.end(input)
   })
+}
+
+function runPosix(
+  executable: string,
+  args: string[],
+  input: string | undefined,
+  timeoutMs: number,
+  signal?: AbortSignal
+): Promise<string> {
+  return new Promise((resolve, reject) => {
+    signal?.throwIfAborted()
+    const child = spawn(executable, args, { env: buildEnv(), detached: true, stdio: 'pipe' })
+    let failure: Error | undefined
+    let escalation: ReturnType<typeof setTimeout> | undefined
+    function killGroup(sig: NodeJS.Signals) {
+      if (child.pid)
+        try {
+          process.kill(-child.pid, sig)
+        } catch {
+          /* Group already exited. */
+        }
+    }
+    const stop = (reason: Error) => {
+      failure ??= reason
+      killGroup('SIGTERM')
+      escalation ??= setTimeout(() => killGroup('SIGKILL'), 500)
+    }
+    const timer = setTimeout(() => stop(new CommandError(`${executable} timed out after ${timeoutMs} ms`)), timeoutMs)
+    const abort = () => stop(signal!.reason)
+    signal?.addEventListener('abort', abort, { once: true })
+    const capture = (stream: typeof child.stdout) => {
+      const chunks: Buffer[] = []
+      let bytes = 0
+      stream.on('data', (data: Buffer) => {
+        bytes += data.length
+        if (bytes <= MAX_BUFFER) chunks.push(data)
+        else if (!failure) stop(new CommandError('CLI output exceeded maxBuffer'))
+      })
+      return chunks
+    }
+    const out = capture(child.stdout),
+      err = capture(child.stderr)
+    child.once('error', (error) => {
+      failure = error
+    })
+    child.once('close', (code, term) => {
+      clearTimeout(timer)
+      if (escalation) {
+        clearTimeout(escalation)
+        killGroup('SIGKILL')
+      }
+      signal?.removeEventListener('abort', abort)
+      if (failure) return reject(failure)
+      const stdout = Buffer.concat(out).toString()
+      if (code === 0) return resolve(stdout)
+      reject(
+        commandFailure(
+          executable,
+          Object.assign(new Error(`Process exited with ${code ?? term}`), { code: code ?? term }),
+          stdout,
+          Buffer.concat(err).toString(),
+          timeoutMs
+        )
+      )
+    })
+    if (input !== undefined) child.stdin.end(input)
+  })
+}
+
+export async function run(
+  command: string,
+  args: string[],
+  input?: string,
+  timeoutMs = 20_000,
+  signal?: AbortSignal
+): Promise<string> {
+  const executable = resolveCommand(command)
+  return (process.platform === 'win32' ? runWindows : runPosix)(executable, args, input, timeoutMs, signal)
 }
