@@ -113,9 +113,18 @@ const en = {
   answerSubject: (number: number) => `Your answer to item ${number}`,
   pickAnAnswer: 'Pick or write an answer',
   noLongerNeedsYou: 'This item no longer needs your answer',
-  alreadyAnswered: (bot: string) => `You already answered; ${bot} has not read it yet`,
+  alreadyAnswered: (bot: string) => `You already delivered an answer; waiting for ${bot} to update this item in Orca`,
+  questionChanged: 'This question changed before your answer was sent. Review the updated question and answer again.',
+  sendFailedOpenChat: (cause: string) =>
+    `Could not deliver the answer (${cause}). Open chat to reply directly in Orca.`,
   chatGone: 'This chat is no longer open in Orca',
-  readingYourAnswer: (bot: string, time: string) => `${bot} to read your answer, sent at ${time}`,
+  chatMissingBot: 'Could not identify the owning bot to reopen this chat',
+  chatClosed: 'This chat is closed in Orca and cannot be reopened',
+  chatClosedOpenedWorkspace: 'This chat is closed in Orca; opened the bot workspace instead',
+  chatPermissionDenied: (cause: string) => `Permission denied opening this chat (${cause})`,
+  chatCliFailed: (cause: string) => `Could not open this chat (${cause})`,
+  readingYourAnswer: (bot: string, time: string) =>
+    `Delivered to ${bot} at ${time} — waiting for Orca item status to update`,
   unreadable: (bots: readonly string[]) =>
     bots.length === 1 ? `${bots[0]} unreadable` : `${bots.length} bots unreadable`,
   tooltipNothing: (missing: string) => `Bot Inbox: nothing needs you${missing}`,
@@ -151,7 +160,7 @@ const en = {
     snoozeMenu: 'Snooze the item until',
     waitLine: {
       needsYou: 'needs your answer',
-      answered: 'has your answer, not read yet',
+      answered: 'handoff sent — waiting for Orca item update',
       waiting: 'is waiting',
       working: 'is working on it',
       planned: 'has it planned'
@@ -161,7 +170,10 @@ const en = {
     sending: 'Sending…',
     openChatOf: (bot: string) => `Open ${bot}'s chat`,
     openChat: 'Open chat',
-    sentTo: (bot: string) => `Sent to ${bot}, who picks the item back up.`,
+    sentTo: (bot: string) =>
+      `Delivered to ${bot}. Waiting for Orca item status to update — check in Open chat if it stays in Needs you.`,
+    deliveredPending: (bot: string, time: string) =>
+      `Delivered to ${bot} at ${time} — still Needs you in Orca. Open chat to confirm or reply directly.`,
     loadingItem: 'Loading the item',
     unreadableContent: (reason: string) => `Could not read the item: ${reason}`,
     botAsks: 'What the bot asks you',
@@ -193,8 +205,8 @@ const en = {
     replyLabel: (reply: string, bot: string) => `Reply ${reply} to ${bot}`,
     snoozeTomorrowKey: 'Snooze until tomorrow, 9 AM (R)',
     snoozeTomorrow: 'Snooze until tomorrow, 9 AM',
-    quickSent: (reply: string, bot: string, number: number, group: string) =>
-      `"${reply}" sent to ${bot}. Item ${number} moves to ${group}.`,
+    quickSent: (reply: string, bot: string, number: number) =>
+      `"${reply}" delivered to ${bot}. Waiting for Orca to update item ${number}.`,
     chatNotOpened: 'The chat could not be opened',
     refresh: 'Refresh',
     readFailed: 'The items could not be read.',
@@ -298,9 +310,17 @@ const fr: Strings = {
   answerSubject: (number) => `Ta réponse à la carte ${number}`,
   pickAnAnswer: 'Choisis ou écris une réponse',
   noLongerNeedsYou: "La carte n'attend plus ta réponse",
-  alreadyAnswered: (bot) => `Tu as déjà répondu ; ${bot} ne l'a pas encore lu`,
+  alreadyAnswered: (bot) => `Tu as déjà transmis une réponse ; en attente que ${bot} mette la carte à jour dans Orca`,
+  questionChanged: "La question a changé avant l'envoi de ta réponse. Relis la nouvelle question avant de répondre.",
+  sendFailedOpenChat: (cause) =>
+    `Impossible de transmettre la réponse (${cause}). Ouvre le chat pour répondre directement dans Orca.`,
   chatGone: "Ce chat n'est plus ouvert dans Orca",
-  readingYourAnswer: (bot, time) => `que ${bot} lise ta réponse, envoyée à ${time}`,
+  chatMissingBot: "Impossible d'identifier le bot propriétaire pour rouvrir ce chat",
+  chatClosed: 'Ce chat est fermé dans Orca et ne peut pas être rouvert',
+  chatClosedOpenedWorkspace: "Ce chat est fermé dans Orca ; l'espace du bot a été ouvert à la place",
+  chatPermissionDenied: (cause) => `Autorisation refusée pour ouvrir ce chat (${cause})`,
+  chatCliFailed: (cause) => `Impossible d'ouvrir ce chat (${cause})`,
+  readingYourAnswer: (bot, time) => `Transmise à ${bot} à ${time} — en attente de mise à jour du statut dans Orca`,
   unreadable: (bots) => (bots.length === 1 ? `${bots[0]} illisible` : `${bots.length} bots illisibles`),
   tooltipNothing: (missing) => `Bot Inbox : rien ne t'attend${missing}`,
   tooltipWaiting: (cards, bots, missing) => `Bot Inbox : ${cards}${bots}${missing}`,
@@ -330,7 +350,7 @@ const fr: Strings = {
     snoozeMenu: "Reporter la carte jusqu'à",
     waitLine: {
       needsYou: 'attend ta réponse',
-      answered: 'a ta réponse, pas encore lue',
+      answered: 'réponse transmise — en attente de mise à jour dans Orca',
       waiting: 'attend',
       working: 'y travaille',
       planned: "l'a prévue"
@@ -340,7 +360,10 @@ const fr: Strings = {
     sending: 'Envoi…',
     openChatOf: (bot) => `Ouvrir le chat de ${bot}`,
     openChat: 'Ouvrir le chat',
-    sentTo: (bot) => `Envoyée à ${bot}, qui reprend la carte.`,
+    sentTo: (bot) =>
+      `Transmise à ${bot}. En attente de mise à jour du statut dans Orca — ouvre le chat si la carte reste en Besoin de toi.`,
+    deliveredPending: (bot, time) =>
+      `Transmise à ${bot} à ${time} — encore en Besoin de toi dans Orca. Ouvre le chat pour vérifier ou répondre directement.`,
     loadingItem: 'Lecture de la carte',
     unreadableContent: (reason) => `Contenu illisible : ${reason}`,
     botAsks: 'Ce que le bot te demande',
@@ -372,7 +395,8 @@ const fr: Strings = {
     replyLabel: (reply, bot) => `Répondre ${reply} à ${bot}`,
     snoozeTomorrowKey: 'Reporter à demain, 9 h (R)',
     snoozeTomorrow: 'Reporter à demain, 9 h',
-    quickSent: (reply, bot, number, group) => `« ${reply} » envoyé à ${bot}. La carte ${number} passe ${group}.`,
+    quickSent: (reply, bot, number) =>
+      `« ${reply} » transmis à ${bot}. En attente de mise à jour de la carte ${number} dans Orca.`,
     chatNotOpened: "Le chat n'a pas pu être ouvert",
     refresh: 'Rafraîchir',
     readFailed: "Les cartes n'ont pas pu être lues.",

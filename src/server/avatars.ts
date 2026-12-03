@@ -103,11 +103,13 @@ export async function botAvatars(
   options: { botsDir?: string; assetDirs?: readonly string[] } = {}
 ): Promise<Record<string, string>> {
   const mascots = await mascotsByBot(options.botsDir)
+  const avatars: Record<string, string> = {}
+  const remaining = new Set(names.filter((name) => mascots.has(name)))
+  if (!remaining.size) return avatars
   for (const dir of options.assetDirs ?? APP_ASSETS) {
     const files = await readdir(dir).catch(() => null)
     if (!files) continue
-    const avatars: Record<string, string> = {}
-    for (const name of names) {
+    for (const name of [...remaining]) {
       const mascot = mascots.get(name)
       const file = mascot && mascotFile(files, mascot)
       if (!file) continue
@@ -117,8 +119,9 @@ export async function botAvatars(
         cache.set(fullPath, `data:image/svg+xml;base64,${svg.toString('base64')}`)
       }
       avatars[name] = cache.get(fullPath)!
+      remaining.delete(name)
     }
-    return avatars
+    if (!remaining.size) break
   }
-  return {}
+  return avatars
 }

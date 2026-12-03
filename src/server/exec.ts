@@ -18,9 +18,16 @@ function defaultIsFile(candidate: string): boolean {
   }
 }
 
-function pathKeyOf(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string {
-  if (platform !== 'win32') return 'PATH'
-  return Object.keys(env).find((key) => key.toLowerCase() === 'path') ?? 'PATH'
+function pathKeysOf(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string[] {
+  if (platform !== 'win32') return ['PATH']
+  const keys = Object.keys(env).filter((key) => key.toLowerCase() === 'path')
+  return keys.length ? keys : ['PATH']
+}
+
+function pathEntriesOf(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string[] {
+  const sep = platform === 'win32' ? ';' : ':'
+  const entries = pathKeysOf(env, platform).flatMap((key) => (env[key] ?? '').split(sep))
+  return dedupeDirs(entries, platform)
 }
 
 function dedupeDirs(dirs: readonly string[], platform: NodeJS.Platform): string[] {
@@ -60,42 +67,51 @@ function extraPathDirs(env: NodeJS.ProcessEnv, platform: NodeJS.Platform, home: 
   )
 }
 
-/** Builds the child process environment with Orca's CLI folders on PATH without duplicating Windows Path keys. */
+/** Builds the child process environment with Orca's CLI folders on PATH, merging duplicate Windows Path/PATH keys into one. */
 export function buildEnv(
   env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
   home: string = env.HOME ?? env.USERPROFILE ?? homedir()
 ): NodeJS.ProcessEnv {
-  const pathKey = pathKeyOf(env, platform)
+  const keys = pathKeysOf(env, platform)
+  const primaryKey = keys[0]!
   const sep = platform === 'win32' ? ';' : ':'
-  const existing = (env[pathKey] ?? '').split(sep).filter(Boolean)
-  const merged = dedupeDirs([...existing, ...extraPathDirs(env, platform, home)], platform).join(sep)
-  return { ...env, [pathKey]: merged }
+  const merged = dedupeDirs([...pathEntriesOf(env, platform), ...extraPathDirs(env, platform, home)], platform).join(
+    sep
+  )
+  const next: NodeJS.ProcessEnv = {}
+  for (const [key, value] of Object.entries(env)) {
+    if (platform === 'win32' && key.toLowerCase() === 'path') continue
+    next[key] = value
+  }
+  next[primaryKey] = merged
+  return next
 }
 
 /**
- * Finds the executable to pass to `execFile`. On Windows, prefers native `.exe` binaries (starting
- * with Orca's own install folder for `orca`) so `.cmd` shims and POSIX scripts are never invoked
- * directly with `execFile`.
+ * Finds the executable to pass to `execFile`. On Windows, requires a verified native `.exe` path
+ * (starting with Orca's own install folder for `orca`) so `.cmd` shims, POSIX scripts, relative
+ * overrides, and unverified bare fallbacks are never invoked with `execFile`.
  */
 export function resolveCommand(command: string, options: ResolveOptions = {}): string {
   const platform = options.platform ?? process.platform
   const env = options.env ?? process.env
   const home = options.home ?? env.HOME ?? env.USERPROFILE ?? homedir()
   const isFile = options.isFile ?? defaultIsFile
-  const sep = platform === 'win32' ? ';' : ':'
-  const pathKey = pathKeyOf(env, platform)
-  const pathDirs = (env[pathKey] ?? '').split(sep).filter(Boolean)
+  const pathDirs = pathEntriesOf(env, platform)
   const extraDirs = extraPathDirs(env, platform, home)
 
   if (platform === 'win32') {
     const isOrca = /^orca(\.exe)?$/i.test(command)
     const configured = env.ORCA_CLI_COMMAND?.trim()
-    if (isOrca && configured && /\.exe$/i.test(configured) && isFile(configured)) return configured
+    if (isOrca && configured && win32.isAbsolute(configured) && /\.exe$/i.test(configured) && isFile(configured)) {
+      return configured
+    }
     const exeName = /\.exe$/i.test(command) ? command : `${command}.exe`
     const searchDirs = dedupeDirs(isOrca ? [...extraDirs, ...pathDirs] : [...pathDirs, ...extraDirs], platform)
     const found = searchDirs.map((dir) => win32.join(dir, exeName)).find((candidate) => isFile(candidate))
-    return found ?? exeName
+    if (!found) throw new CommandError(`${command} executable was not found in Orca install folders or PATH`)
+    return found
   }
 
   const searchDirs = dedupeDirs([...pathDirs, ...extraDirs], platform)
@@ -108,8 +124,15 @@ export class CommandError extends Error {}
 /** Runs a CLI and rejects with its first stderr line, so the panel can say why. */
 export function run(command: string, args: string[], input?: string, timeoutMs = 20_000): Promise<string> {
   return new Promise((resolve, reject) => {
+    let executable: string
+    try {
+      executable = resolveCommand(command)
+    } catch (error) {
+      reject(error instanceof Error ? error : new CommandError(String(error)))
+      return
+    }
     const child = execFile(
-      resolveCommand(command),
+      executable,
       args,
       {
         timeout: timeoutMs,

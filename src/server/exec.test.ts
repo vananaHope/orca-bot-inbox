@@ -1,5 +1,5 @@
 import { assert, test } from 'orca/testing'
-import { buildEnv, resolveCommand } from './exec'
+import { buildEnv, CommandError, resolveCommand } from './exec'
 
 test('on Windows, prefers LOCALAPPDATA orca.exe and skips POSIX scripts and .cmd shims', () => {
   const files = new Set([
@@ -17,7 +17,7 @@ test('on Windows, prefers LOCALAPPDATA orca.exe and skips POSIX scripts and .cmd
   assert.equal(resolved, 'C:\\Users\\alice\\AppData\\Local\\Programs\\orca\\resources\\bin\\orca.exe')
 })
 
-test('on Windows, falls back to PATH .exe when LOCALAPPDATA install is absent, never bare or .cmd', () => {
+test('on Windows, falls back to PATH .exe when LOCALAPPDATA install is absent, and throws explicitly if none exist', () => {
   const files = new Set(['C:\\shims\\orca', 'C:\\shims\\orca.cmd', 'C:\\tools\\orca.exe'])
   const resolved = resolveCommand('orca', {
     platform: 'win32',
@@ -27,16 +27,19 @@ test('on Windows, falls back to PATH .exe when LOCALAPPDATA install is absent, n
   })
   assert.equal(resolved, 'C:\\tools\\orca.exe')
 
-  const missing = resolveCommand('orca', {
-    platform: 'win32',
-    home: 'C:\\Users\\alice',
-    env: { LOCALAPPDATA: 'C:\\Users\\alice\\AppData\\Local', PATH: 'C:\\shims' },
-    isFile: (candidate) => candidate === 'C:\\shims\\orca' || candidate === 'C:\\shims\\orca.cmd'
-  })
-  assert.equal(missing, 'orca.exe')
+  assert.throws(
+    () =>
+      resolveCommand('orca', {
+        platform: 'win32',
+        home: 'C:\\Users\\alice',
+        env: { LOCALAPPDATA: 'C:\\Users\\alice\\AppData\\Local', PATH: 'C:\\shims' },
+        isFile: (candidate) => candidate === 'C:\\shims\\orca' || candidate === 'C:\\shims\\orca.cmd'
+      }),
+    (error) => error instanceof CommandError
+  )
 })
 
-test('on Windows, honors ORCA_CLI_COMMAND only when it is an existing .exe file', () => {
+test('on Windows, honors ORCA_CLI_COMMAND only when it is an absolute existing .exe file', () => {
   const exe = 'D:\\CustomOrca\\resources\\bin\\orca.exe'
   assert.equal(
     resolveCommand('orca', {
@@ -60,16 +63,46 @@ test('on Windows, honors ORCA_CLI_COMMAND only when it is an existing .exe file'
     }),
     fallback
   )
+  // Relative ORCA_CLI_COMMAND must be ignored even if isFile reports true for it
+  assert.equal(
+    resolveCommand('orca', {
+      platform: 'win32',
+      home: 'C:\\Users\\alice',
+      env: {
+        ORCA_CLI_COMMAND: 'relative\\orca.exe',
+        LOCALAPPDATA: 'C:\\Users\\alice\\AppData\\Local'
+      },
+      isFile: (candidate) => candidate === 'relative\\orca.exe' || candidate === fallback
+    }),
+    fallback
+  )
 })
 
-test('on Windows, buildEnv updates existing Path casing without adding a duplicate PATH key', () => {
-  const env = buildEnv(
+test('on Windows, buildEnv merges simultaneous Path and PATH keys into a single key', () => {
+  const single = buildEnv(
     { Path: 'C:\\Windows\\System32', LOCALAPPDATA: 'C:\\Users\\alice\\AppData\\Local' },
     'win32',
     'C:\\Users\\alice'
   )
-  assert.equal('PATH' in env, false)
-  assert.ok(env.Path?.includes('C:\\Users\\alice\\AppData\\Local\\Programs\\orca\\resources\\bin'))
+  assert.equal('PATH' in single, false)
+  assert.ok(single.Path?.includes('C:\\Users\\alice\\AppData\\Local\\Programs\\orca\\resources\\bin'))
+
+  const both = buildEnv(
+    {
+      Path: 'C:\\Windows\\System32',
+      PATH: 'C:\\Tools;C:\\windows\\system32',
+      LOCALAPPDATA: 'C:\\Users\\alice\\AppData\\Local'
+    },
+    'win32',
+    'C:\\Users\\alice'
+  )
+  const pathKeys = Object.keys(both).filter((key) => key.toLowerCase() === 'path')
+  assert.deepEqual(pathKeys, ['Path'])
+  assert.deepEqual(both.Path?.split(';'), [
+    'C:\\Windows\\System32',
+    'C:\\Tools',
+    'C:\\Users\\alice\\AppData\\Local\\Programs\\orca\\resources\\bin'
+  ])
 })
 
 test('on macOS and Linux, keeps PATH and Orca.app binary lookup without .exe', () => {

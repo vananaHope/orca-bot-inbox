@@ -41,20 +41,27 @@ test('locates unpacked renderer assets on Windows and macOS', () => {
   ])
 })
 
-test('encodes matched mascot SVGs as data URLs from the first readable assets directory', async () => {
+test('encodes matched mascot SVGs as data URLs and falls through to later asset directories for missing mascots', async () => {
   const root = await mkdtemp(join(tmpdir(), 'avatars-'))
   const botsDir = join(root, 'bots')
-  const assetsDir = join(root, 'assets')
+  const firstAssets = join(root, 'assets-1')
+  const secondAssets = join(root, 'assets-2')
   await mkdir(join(botsDir, 'manager'), { recursive: true })
-  await mkdir(assetsDir, { recursive: true })
+  await mkdir(join(botsDir, 'intake'), { recursive: true })
+  await mkdir(firstAssets, { recursive: true })
+  await mkdir(secondAssets, { recursive: true })
   await writeFile(join(botsDir, 'manager', 'bot.json'), '{"name":"매니저","avatar":"mascot:B1"}')
-  await writeFile(join(assetsDir, 'B1-DVAXFugz.svg'), '<svg/>')
+  await writeFile(join(botsDir, 'intake', 'bot.json'), '{"name":"접수원","avatar":"mascot:F1"}')
+  await writeFile(join(firstAssets, 'B1-DVAXFugz.svg'), '<svg id="first-b1"/>')
+  await writeFile(join(secondAssets, 'B1-OTHER.svg'), '<svg id="second-b1"/>')
+  await writeFile(join(secondAssets, 'F1-DGD_4jPz.svg'), '<svg id="second-f1"/>')
 
-  const avatars = await botAvatars(['매니저', 'Unknown'], {
+  const avatars = await botAvatars(['매니저', '접수원', 'Unknown'], {
     botsDir,
-    assetDirs: [join(root, 'missing'), assetsDir]
+    assetDirs: [join(root, 'missing'), firstAssets, secondAssets]
   })
   assert.deepEqual(avatars, {
-    매니저: `data:image/svg+xml;base64,${Buffer.from('<svg/>').toString('base64')}`
+    매니저: `data:image/svg+xml;base64,${Buffer.from('<svg id="first-b1"/>').toString('base64')}`,
+    접수원: `data:image/svg+xml;base64,${Buffer.from('<svg id="second-f1"/>').toString('base64')}`
   })
 })

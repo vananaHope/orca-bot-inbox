@@ -42,33 +42,71 @@ test('reads every local bot, skips paired-server bots, follows cursors, and name
   )
 })
 
-test("opens the workspace that holds the item's chat, falls back to bot chats open, and says so when gone", async () => {
-  const runner = async () =>
-    envelope({ agents: [{ orcaSessionId: 'chat-1', worktreeId: 'folder:abc' }, { orcaSessionId: 'other' }] })
+test('opens the exact bot chat first via --bot, falls back when closed or missing chatId, and classifies errors', async () => {
+  const calls: string[][] = []
   const opened: string[] = []
   const open = async (id: string) => void opened.push(id)
-  assert.deepEqual(await openChat(runner, open, 'chat-1'), { opened: true })
-  assert.deepEqual(await openChat(runner, open, 'chat:orca_session_id:chat-1'), { opened: true })
-  assert.deepEqual(opened, ['folder:abc', 'folder:abc'])
-  assert.deepEqual(await openChat(runner, open, 'gone'), {
-    opened: false,
-    reason: "Ce chat n'est plus ouvert dans Orca"
-  })
 
-  const calls: string[][] = []
-  const reopenRunner = async (args: string[]) => {
+  const exactRunner = async (args: string[]) => {
     calls.push(args)
-    if (args[0] === 'agent') return envelope({ agents: [] })
-    if (args[0] === 'bot' && args[1] === 'chats' && args[2] === 'open' && args[3] === 'dropped-tab')
-      return envelope({ chatId: 'dropped-tab', bot: '매니저', focused: true })
-    throw new Error('chat closed')
+    if (args[0] === 'bot' && args[1] === 'chats' && args[2] === 'open') {
+      assert.equal(args[args.indexOf('--bot') + 1], '매니저')
+      assert.ok(args.includes('--focus'))
+      return envelope({ chatId: args[3], bot: '매니저', focused: true })
+    }
+    throw new Error('should not fall back to agent list when bot chats open succeeds')
   }
-  assert.deepEqual(await openChat(reopenRunner, open, 'dropped-tab'), { opened: true })
-  assert.deepEqual(calls.at(-1), ['bot', 'chats', 'open', 'dropped-tab', '--focus', '--json'])
-  assert.deepEqual(await openChat(reopenRunner, open, 'closed-tab'), {
-    opened: false,
-    reason: "Ce chat n'est plus ouvert dans Orca"
-  })
+  assert.deepEqual(await openChat(exactRunner, open, 'chat:orca_session_id:chat-1', '매니저'), { opened: true })
+  assert.deepEqual(calls, [['bot', 'chats', 'open', 'chat-1', '--bot', '매니저', '--focus', '--json']])
+  assert.deepEqual(opened, [])
+
+  // Closed chat falls back to workspace and reports closed code
+  const closedRunner = async (args: string[]) => {
+    if (args[0] === 'bot') throw new Error('Chat is closed and cannot be reopened')
+    return envelope({ agents: [{ orcaSessionId: 'closed-1', worktreeId: 'folder:mgr', workspace: '매니저' }] })
+  }
+  const closedWithFallback = await openChat(closedRunner, open, 'closed-1', '매니저')
+  assert.equal(closedWithFallback.opened, true)
+  assert.equal(closedWithFallback.code, 'closed')
+  assert.deepEqual(opened, ['folder:mgr'])
+
+  const closedGoneRunner = async (args: string[]) => {
+    if (args[0] === 'bot') throw new Error('Chat is closed')
+    return envelope({ agents: [] })
+  }
+  assert.equal((await openChat(closedGoneRunner, open, 'closed-2', '매니저')).code, 'closed')
+  assert.equal((await openChat(closedGoneRunner, open, 'closed-2', '매니저')).opened, false)
+
+  // Permission denial and generic CLI failures do not silently fall back
+  const permRunner = async (args: string[]) => {
+    if (args[0] === 'bot') throw new Error('permission denied: consumer_fenced')
+    throw new Error('must not fall back on permission error')
+  }
+  assert.equal((await openChat(permRunner, open, 'chat-1', '매니저')).code, 'permission')
+
+  const cliFailRunner = async (args: string[]) => {
+    if (args[0] === 'bot') throw new Error('runtime socket timeout')
+    throw new Error('must not fall back on generic CLI error')
+  }
+  assert.equal((await openChat(cliFailRunner, open, 'chat-1', '매니저')).code, 'cli_error')
+
+  // Missing owner bot skips `bot chats open` (never calls it without `--bot`) and distinguishes missing_bot when not in agent list
+  const missingBotCalls: string[][] = []
+  const missingBotRunner = async (args: string[]) => {
+    missingBotCalls.push(args)
+    return envelope({ agents: [{ orcaSessionId: 'chat-1', worktreeId: 'folder:abc' }] })
+  }
+  assert.deepEqual(await openChat(missingBotRunner, open, 'chat-1'), { opened: true })
+  assert.ok(missingBotCalls.every((args) => args[0] === 'agent'))
+  const missingBotGone = await openChat(missingBotRunner, open, 'gone')
+  assert.equal(missingBotGone.opened, false)
+  assert.equal(missingBotGone.code, 'missing_bot')
+
+  // Missing chatId falls back to matching workspace by bot name
+  const botOnlyRunner = async () =>
+    envelope({ agents: [{ orcaSessionId: 'home-1', worktreeId: 'folder:bot', workspace: '매니저' }] })
+  assert.deepEqual(await openChat(botOnlyRunner, open, null, '매니저'), { opened: true })
+  assert.equal(opened.at(-1), 'folder:bot')
 })
 
 test("a snooze kept here holds until its date and wins over Orca's earlier one; an ended one is ignored", async () => {
@@ -156,10 +194,14 @@ test('an answer goes to the chat that owns the item, only while the item still w
       })
     return envelope({ sent: true })
   }
-  assert.deepEqual(await answerItem(runner, 62, [{ question: 'Tu les changes ?', reply: '  Oui\u0007 ' }]), {
-    sent: true,
-    question: 'e1066'
-  })
+  assert.deepEqual(
+    await answerItem(runner, 62, [{ question: 'Tu les changes ?', reply: '  Oui\u0007 ' }], null, 'e1066', {}),
+    {
+      sent: true,
+      question: 'e1066',
+      deliveryOnly: true
+    }
+  )
   const send = calls.find((args) => args[0] === 'orchestration')!
   assert.deepEqual(send.slice(0, 10), [
     'orchestration',
@@ -176,15 +218,73 @@ test('an answer goes to the chat that owns the item, only while the item still w
   assert.match(send[send.indexOf('--body') + 1]!, /Question : Tu les changes \?\nRéponse : Oui\n/)
   calls.length = 0
   status = 'done'
-  assert.deepEqual(await answerItem(runner, 62, [{ question: 'Q', reply: 'Oui' }]), {
+  assert.deepEqual(await answerItem(runner, 62, [{ question: 'Q', reply: 'Oui' }], null, 'e1066', {}), {
     sent: false,
-    reason: "La carte n'attend plus ta réponse"
+    reason: "La carte n'attend plus ta réponse",
+    error: "La carte n'attend plus ta réponse"
   })
   assert.ok(calls.every((args) => args[0] !== 'orchestration'))
-  assert.deepEqual(await answerItem(runner, 62, [{ question: 'Q', reply: '   ' }]), {
+  assert.deepEqual(await answerItem(runner, 62, [{ question: 'Q', reply: '   ' }], null, 'e1066', {}), {
     sent: false,
-    reason: 'Choisis ou écris une réponse'
+    reason: 'Choisis ou écris une réponse',
+    error: 'Choisis ou écris une réponse'
   })
+})
+
+test('blocks sending and marks stale when the open question changed before submission', async () => {
+  const { answerItem } = await import('./worker')
+  const calls: string[][] = []
+  const runner = async (args: string[]) => {
+    calls.push(args)
+    if (args[0] === 'bot')
+      return envelope({
+        item: {
+          status: 'needs_you',
+          title: 'T',
+          owner: { name: 'Cofounder' },
+          question: { eventId: 'e2000' }
+        }
+      })
+    throw new Error('must never send on stale question')
+  }
+  const result = await answerItem(runner, 5, [{ question: 'Old Q', reply: 'Oui' }], null, 'e1066', {})
+  assert.equal(result.sent, false)
+  assert.equal(result.stale, true)
+  assert.ok(result.error)
+  assert.ok(calls.every((args) => args[0] !== 'orchestration'))
+})
+
+test('surfaces sender rejection or CLI failure cleanly without crashing, and omits --from in injected sessions', async () => {
+  const { answerItem } = await import('./worker')
+  const calls: string[][] = []
+  const failingRunner = async (args: string[]) => {
+    calls.push(args)
+    if (args[0] === 'bot')
+      return envelope({
+        item: { status: 'needs_you', title: 'T', owner: { name: 'Cofounder' }, question: { eventId: 'e1' } }
+      })
+    throw new Error('consumer_fenced: drop --from')
+  }
+  const failed = await answerItem(failingRunner, 5, [{ question: 'Q', reply: 'Oui' }], null, 'e1', {})
+  assert.equal(failed.sent, false)
+  assert.equal(failed.stale, undefined)
+  assert.match(failed.error ?? '', /consumer_fenced/)
+
+  const sessionCalls: string[][] = []
+  const sessionRunner = async (args: string[]) => {
+    sessionCalls.push(args)
+    if (args[0] === 'bot')
+      return envelope({
+        item: { status: 'needs_you', title: 'T', owner: { name: 'Cofounder' }, question: { eventId: 'e1' } }
+      })
+    return envelope({ messageId: 'msg_1' })
+  }
+  const ok = await answerItem(sessionRunner, 5, [{ question: 'Q', reply: 'Oui' }], null, 'e1', {
+    ORCA_AGENT_SESSION_ID: 'sess-123'
+  })
+  assert.equal(ok.sent, true)
+  const sentArgs = sessionCalls.find((args) => args[0] === 'orchestration')!
+  assert.equal(sentArgs.includes('--from'), false)
 })
 
 test('a question already answered from here is not answered twice, and a new question can be', async () => {
@@ -196,15 +296,14 @@ test('a question already answered from here is not answered twice, and a new que
           item: { status: 'needs_you', title: 'T', owner: { name: 'Cofounder' }, question: { eventId: question } }
         })
       : envelope({ sent: true })
-  assert.deepEqual(await answerItem(runner, 5, [{ question: 'Q', reply: 'Oui' }], 'e1066'), {
-    sent: false,
-    reason: "Tu as déjà répondu ; Cofounder ne l'a pas encore lu"
-  })
+  const dup = await answerItem(runner, 5, [{ question: 'Q', reply: 'Oui' }], 'e1066', 'e1066', {})
+  assert.equal(dup.sent, false)
+  assert.match(dup.reason ?? '', /Cofounder/)
   question = 'e2000'
-  assert.equal((await answerItem(runner, 5, [{ question: 'Q', reply: 'Oui' }], 'e1066')).sent, true)
+  assert.equal((await answerItem(runner, 5, [{ question: 'Q', reply: 'Oui' }], 'e1066', 'e2000', {})).sent, true)
 })
 
-test('an answered card waits on its bot until the bot asks something else or moves it', async () => {
+test('a delivered handoff keeps the item honestly in needs_you until Orca moves it or replaces its question', async () => {
   const { withAnswers, waitingOnYou } = await import('./worker')
   const at = NOW - 60_000
   const board = {
@@ -222,15 +321,14 @@ test('an answered card waits on its bot until the bot asks something else or mov
   assert.deepEqual(
     shown.items.map((row) => [row.number, row.status, row.answeredAt]),
     [
-      [1, 'waiting', at],
+      [1, 'needs_you', at],
       [2, 'needs_you', null],
       [3, 'needs_you', null]
     ]
   )
-  assert.match(shown.items[0]!.waitsOn!, /^que Cofounder lise ta réponse, envoyée à/)
   assert.deepEqual(
     waitingOnYou(shown, NOW).map((row) => row.number),
-    [2, 3]
+    [1, 2, 3]
   )
 })
 
@@ -263,12 +361,13 @@ test('on an English machine the bot gets its answer in English, and the status b
           })
         : envelope({ sent: true })
     }
-    await answerItem(runner, 5, [{ question: 'Q', reply: 'Yes' }])
+    await answerItem(runner, 5, [{ question: 'Q', reply: 'Yes' }], null, 'e1', {})
     const send = calls.find((args) => args[0] === 'orchestration')!
     assert.equal(send[send.indexOf('--subject') + 1], 'Your answer to item 5')
-    assert.deepEqual(await answerItem(runner, 5, [{ question: 'Q', reply: ' ' }]), {
+    assert.deepEqual(await answerItem(runner, 5, [{ question: 'Q', reply: ' ' }], null, 'e1', {}), {
       sent: false,
-      reason: 'Pick or write an answer'
+      reason: 'Pick or write an answer',
+      error: 'Pick or write an answer'
     })
     const a = item({ number: 1, bot: 'Cofounder', title: 'Pick' })
     const b = item({ number: 2, bot: 'Release Manager' })
