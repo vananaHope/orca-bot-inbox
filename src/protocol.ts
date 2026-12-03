@@ -2,6 +2,7 @@
 export type ItemStatus = 'needs_you' | 'in_progress' | 'waiting' | 'planned'
 
 export type HostInfo = { id: string; name: string; reachable?: boolean; error?: string }
+/** Only the local host accepts panel answers. Remote items are read-only and open in the bot home. */
 export type ItemIdentity = { hostId: string; hostName: string; key: string }
 
 /** One open item of one bot, reduced to what the item itself already shows. */
@@ -70,6 +71,7 @@ export type ItemDetail = ItemIdentity & {
 
 export type Board = {
   hosts: HostInfo[]
+  discoveryError?: string
   selectedHosts: string[]
   items: BotItem[]
   /** Bots whose items could not be read, with why. */

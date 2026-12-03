@@ -1,5 +1,5 @@
 // What the panel draws, computed from the board and the person's choices, with no DOM: tested in Node.
-import { ageLabel, applyFilters, choices, groupItems, isSnoozed, needsYou, whenLabel } from '../items'
+import { botKey, ageLabel, groupItems, isSnoozed, needsYou, whenLabel } from '../items'
 import { language, t } from '../i18n'
 
 export { isSnoozed }
@@ -19,7 +19,7 @@ export type Choices = {
   uncapped: GroupKey[]
 }
 
-export type BotChip = { name: string; avatar: string | null; needsYou: number; open: number }
+export type BotChip = { key: string; name: string; avatar: string | null; needsYou: number; open: number }
 
 export type GroupView = {
   status: GroupKey
@@ -43,31 +43,38 @@ export type View = {
 
 /** The bots in the strip: those with something waiting on you first, then by name. */
 function botChips(board: Board): BotChip[] {
-  return choices(board.items.map((item) => item.bot))
-    .map((name) => {
-      const own = board.items.filter((item) => item.bot === name)
-      return {
-        name,
-        avatar: own.every((item) => item.hostId === 'local') ? (board.avatars[name] ?? null) : null,
-        needsYou: own.filter((item) => item.status === 'needs_you' && !isSnoozed(item, board.loadedAt)).length,
-        open: own.length
-      }
-    })
-    .sort((a, b) => b.needsYou - a.needsYou || a.name.localeCompare(b.name, language()))
+  const groups = new Map<string, BotChip>()
+  for (const item of board.items) {
+    const key = botKey(item)
+    const chip = groups.get(key) ?? {
+      key,
+      name: item.bot,
+      avatar: item.hostId === 'local' ? (board.avatars[item.bot] ?? null) : null,
+      needsYou: 0,
+      open: 0
+    }
+    chip.open++
+    if (item.status === 'needs_you' && !isSnoozed(item, board.loadedAt)) chip.needsYou++
+    groups.set(key, chip)
+  }
+  return [...groups.values()].sort(
+    (a, b) => b.needsYou - a.needsYou || a.name.localeCompare(b.name, language()) || a.key.localeCompare(b.key)
+  )
 }
 
 export function buildView(board: Board, chosen: Choices): View {
   const bots = botChips(board)
   // a stored choice whose bot left the board falls back to all, instead of hiding everything
-  const bot = chosen.bot !== null && bots.some((chip) => chip.name === chosen.bot) ? chosen.bot : null
+  const picked = bots.find((chip) => chip.key === chosen.bot)
+  const bot = picked?.key ?? null
   const now = board.loadedAt
-  const filtered = applyFilters(board.items, { bot })
+  const filtered = picked ? board.items.filter((i) => botKey(i) === picked.key) : board.items
   const shown = filtered.filter((item) => !isSnoozed(item, now))
   const snoozed = filtered
     .filter((item) => isSnoozed(item, now))
     .sort((a, b) => (a.snoozedUntil ?? 0) - (b.snoozedUntil ?? 0) || a.number - b.number || a.key.localeCompare(b.key))
   const { count, oldestAt } = needsYou(shown)
-  const waitingBots = new Set(shown.filter((item) => item.status === 'needs_you').map((item) => item.bot)).size
+  const waitingBots = new Set(shown.filter((item) => item.status === 'needs_you').map(botKey)).size
   const sections: { status: GroupKey; label: string; items: BotItem[] }[] = [
     ...groupItems(shown),
     ...(snoozed.length ? [{ status: 'snoozed' as const, label: t().snoozedGroup, items: snoozed }] : [])
@@ -91,8 +98,8 @@ export function buildView(board: Board, chosen: Choices): View {
     headline:
       count === 0
         ? null
-        : bot !== null
-          ? strings.forBot(bot, strings.needYou(count))
+        : picked
+          ? strings.forBot(picked.name, strings.needYou(count))
           : `${strings.needYou(count)}${waitingBots > 1 ? strings.acrossBots(waitingBots) : ''}`,
     since:
       oldestAt === null
@@ -122,7 +129,7 @@ export function pruneStaleDetails<T extends { status: string; detail?: Pick<Item
   const next: Record<string, T> = {}
   for (const [key, entry] of Object.entries(details)) {
     const item = byKey.get(key)
-    if (entry.status === 'ready' && entry.detail && (!item || !isDetailFresh(entry.detail, item))) {
+    if (!item || (entry.status === 'ready' && entry.detail && !isDetailFresh(entry.detail, item))) {
       changed = true
       continue
     }
@@ -173,4 +180,30 @@ export function snoozeChoices(now: number): { label: string; until: number; name
   return choices
     .filter((choice, index) => choices.findIndex((other) => other.until === choice.until) === index)
     .map((choice) => ({ ...choice, name: strings.name(choice.until), when: strings.when(choice.until) }))
+}
+
+export const seenValue = (item: BotItem) => item.questionId ?? `${item.status}:${item.createdAt}`
+
+/** Reserve non-item keys for host baselines. Legacy numeric entries already track the local baseline. */
+export function seedSeen(board: Board, seen: Record<string, string>) {
+  const next = { ...seen }
+  let changed = false
+  for (const host of board.hosts) {
+    const marker = `seen-host:${host.id}:seeded`
+    if (!board.selectedHosts.includes(host.id)) {
+      if (next[marker] === '1') {
+        next[marker] = 'inactive'
+        changed = true
+      }
+      continue
+    }
+    if (next[marker] === '1' || !host.reachable || board.failures.some((f) => f.hostId === host.id)) continue
+    if (next[marker] === 'inactive' || host.id !== 'local' || !Object.keys(seen).some((key) => /^\d+$/.test(key))) {
+      for (const row of board.items)
+        if (row.hostId === host.id && row.status === 'needs_you') next[row.key] = seenValue(row)
+    }
+    next[marker] = '1'
+    changed = true
+  }
+  return changed ? next : seen
 }

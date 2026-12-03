@@ -5,6 +5,10 @@ import { language, t, type RelativeDay } from './i18n.ts'
 /** The open statuses, in the order the panel shows their groups. */
 export const STATUSES: readonly ItemStatus[] = ['needs_you', 'in_progress', 'waiting', 'planned']
 
+export function botKey(item: Pick<BotItem, 'hostId' | 'bot'>): string {
+  return JSON.stringify([item.hostId, item.bot])
+}
+
 export function itemKey(hostId: string, number: number): string {
   return hostId === 'local' ? String(number) : `${hostId}:${number}`
 }
