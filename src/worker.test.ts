@@ -175,6 +175,31 @@ test('openChat classifies stdout JSON error envelopes (empty stderr): has no ope
   assert.equal(cliStdout.opened, false)
   assert.equal(cliStdout.code, 'cli_error')
   assert.match(cliStdout.reason ?? '', /runtime_unavailable/)
+
+  // Missing executable and closed transport errors must be cli_error with 0 agent-list / workspace fallbacks
+  for (const failure of [
+    commandFailure('orca', Object.assign(new Error('spawn orca ENOENT'), { code: 'ENOENT' }), '', '', 20_000),
+    new Error('orca executable was not found in Orca install folders or PATH'),
+    new Error('orca not found'),
+    new Error('connection closed'),
+    failStdout('transport_error', 'socket closed before response')
+  ]) {
+    const calls: string[][] = []
+    const fallbackOpened: string[] = []
+    const result = await openChat(
+      async (args: string[]) => {
+        calls.push(args)
+        throw failure
+      },
+      async (id: string) => void fallbackOpened.push(id),
+      'chat-1',
+      '매니저'
+    )
+    assert.equal(result.opened, false)
+    assert.equal(result.code, 'cli_error')
+    assert.equal(calls.filter((args) => args[0] === 'agent').length, 0)
+    assert.deepEqual(fallbackOpened, [])
+  }
 })
 
 test("a snooze kept here holds until its date and wins over Orca's earlier one; an ended one is ignored", async () => {

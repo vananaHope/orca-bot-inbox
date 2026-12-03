@@ -189,7 +189,13 @@ export type OpenChatResult = {
 const normalizeSessionId = (id: string) => id.replace(/^chat:/, '').replace(/^orca_session_id:/, '')
 
 const PERMISSION_ERROR = /permission|denied|forbidden|unauthori|refus|fenced|consent/i
-const CLOSED_CHAT_ERROR = /has no open chat|closed|archived|not open|not found|unknown chat|no longer/i
+const CLOSED_CHAT_CODE = /^(?:chat_closed|chat_not_found)$/i
+const CLOSED_CHAT_MESSAGE =
+  /\b(?:has no open chat|no open chat|unknown chat|closed chat|archived chat)\b|\bchat\s+(?:is\s+)?(?:closed|archived|not open|not found|no longer open)\b|\bcannot\s+(?:re)?open\s+(?:a\s+)?closed\s+chat\b/i
+
+function isClosedChatError(info: { code: string; message: string }): boolean {
+  return CLOSED_CHAT_CODE.test(info.code) || CLOSED_CHAT_MESSAGE.test(info.message)
+}
 
 async function openWorkspaceFallback(
   runner: Runner,
@@ -251,7 +257,7 @@ export async function openChat(
         const cause = info.code && !info.message.includes(info.code) ? `${info.code}: ${info.message}` : info.message
         return { opened: false, code: 'permission', reason: t().chatPermissionDenied(cause) }
       }
-      if (CLOSED_CHAT_ERROR.test(info.combined)) {
+      if (isClosedChatError(info)) {
         if (await openWorkspaceFallback(runner, open, target, ownerBot))
           return { opened: true, code: 'closed', reason: t().chatClosedOpenedWorkspace }
         return { opened: false, code: 'closed', reason: t().chatClosed }
