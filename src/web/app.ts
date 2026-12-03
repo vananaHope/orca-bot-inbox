@@ -10,8 +10,10 @@ import {
   askOf,
   buildView,
   DEFAULT_OPEN,
+  isDetailFresh,
   isSnoozed,
   moreLabel,
+  pruneStaleDetails,
   prSummary,
   snoozeChoices,
   type BotChip,
@@ -379,12 +381,21 @@ function Detail({
   }, [item.questionId])
   const now = Date.now()
   const decisions = state?.status === 'ready' ? state.detail.decisions : []
+  const detailFresh = state?.status === 'ready' && isDetailFresh(state.detail, item)
   const replyOf = (index: number) => (typed[index]?.trim() ? typed[index]!.trim() : (picked[index] ?? ''))
-  // the panel delivers a handoff for the open question; Orca's own chat stays one press away
+  // the panel delivers a handoff for the displayed question; Orca's own chat stays one press away
   const deliveredPending = item.status === 'needs_you' && item.answeredAt !== null
-  const canAnswer = item.status === 'needs_you' && decisions.length > 0 && sending !== 'sent' && !deliveredPending
+  const canAnswer =
+    item.status === 'needs_you' && detailFresh && decisions.length > 0 && sending !== 'sent' && !deliveredPending
   const ready = canAnswer && decisions.every((_, index) => replyOf(index))
   async function send(): Promise<void> {
+    if (state?.status !== 'ready') return
+    if (!isDetailFresh(state.detail, item)) {
+      setSending('idle')
+      setSendNote(t().questionChanged)
+      onRefreshDetail()
+      return
+    }
     setSending('sending')
     setSendNote(null)
     try {
@@ -394,7 +405,7 @@ function Detail({
           question: plainText(decision.question),
           reply: replyOf(index)
         })),
-        expectedQuestionEventId: item.questionId ?? ''
+        expectedQuestionEventId: state.detail.questionEventId
       })
       if (answer.stale) {
         setSending('idle')
@@ -1012,7 +1023,8 @@ export function App() {
     markSeen(item)
     setExpanded(item.number)
     setOpenNote(null)
-    if (details[item.number]?.status === 'ready') return
+    const cached = details[item.number]
+    if (cached?.status === 'ready' && isDetailFresh(cached.detail, item)) return
     await loadDetail(item)
   }
 
@@ -1051,17 +1063,25 @@ export function App() {
     }
   }
 
-  // an answered card moves to Waiting: its group opens so the card stays in sight, still unfolded
+  // when the board updates, keep the expanded item's group open and drop stale cached details
   useEffect(() => {
-    if (expanded === null || !board) return
+    if (!board) return
+    setDetails((all) => pruneStaleDetails(all, board.items))
+    if (expanded === null) return
     const item = board.items.find((candidate) => candidate.number === expanded)
-    if (!item || isSnoozed(item, board.loadedAt)) return
+    if (!item) return
+    const cached = details[item.number]
+    if (cached?.status === 'ready' && !isDetailFresh(cached.detail, item)) void loadDetail(item)
+    if (isSnoozed(item, board.loadedAt)) return
     setOpen((list) => (list.includes(item.status) ? list : [...list, item.status]))
   }, [board])
 
   // the worker reads the bots on its own and says when what they show changed
   useEffect(() => {
-    const subscription = orca.plugin.on('board.changed', (next) => setBoard(next))
+    const subscription = orca.plugin.on('board.changed', (next) => {
+      setDetails((all) => pruneStaleDetails(all, next.items))
+      setBoard(next)
+    })
     return () => subscription.dispose()
   }, [])
 

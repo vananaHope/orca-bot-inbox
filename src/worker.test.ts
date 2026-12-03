@@ -1,5 +1,6 @@
 import { assert, test } from 'orca/testing'
-import { loadBoard, openChat } from './worker'
+import { commandFailure } from './server/exec'
+import { loadBoard, openChat, showItem } from './worker'
 import { DAY, NOW, inLanguage, item } from './test-fixtures'
 
 const envelope = (result: unknown) => JSON.stringify({ ok: true, result })
@@ -107,6 +108,73 @@ test('opens the exact bot chat first via --bot, falls back when closed or missin
     envelope({ agents: [{ orcaSessionId: 'home-1', worktreeId: 'folder:bot', workspace: '매니저' }] })
   assert.deepEqual(await openChat(botOnlyRunner, open, null, '매니저'), { opened: true })
   assert.equal(opened.at(-1), 'folder:bot')
+})
+
+test('openChat classifies stdout JSON error envelopes (empty stderr): has no open chat, permission, and CLI error', async () => {
+  const opened: string[] = []
+  const open = async (id: string) => void opened.push(id)
+  const failStdout = (code: string, message: string) =>
+    commandFailure(
+      'orca',
+      Object.assign(new Error('Command failed'), { code: '1' }),
+      JSON.stringify({ ok: false, error: { code, message } }),
+      '',
+      20_000
+    )
+
+  // Orca 1.4.287 prints "매니저 has no open chat ..." to stdout JSON with empty stderr
+  const noOpenChatRunner = async (args: string[]) => {
+    if (args[0] === 'bot')
+      throw failStdout(
+        'invalid_argument',
+        '매니저 has no open chat chat-closed. `orca bot chats --bot 매니저` lists them.'
+      )
+    return envelope({ agents: [{ orcaSessionId: 'home', worktreeId: 'folder:mgr', workspace: '매니저' }] })
+  }
+  const closedFallback = await openChat(noOpenChatRunner, open, 'chat-closed', '매니저')
+  assert.equal(closedFallback.opened, true)
+  assert.equal(closedFallback.code, 'closed')
+  assert.deepEqual(opened, ['folder:mgr'])
+
+  const noOpenChatGone = await openChat(
+    async (args: string[]) => {
+      if (args[0] === 'bot') throw failStdout('invalid_argument', '매니저 has no open chat chat-gone.')
+      return envelope({ agents: [] })
+    },
+    open,
+    'chat-gone',
+    '매니저'
+  )
+  assert.equal(noOpenChatGone.opened, false)
+  assert.equal(noOpenChatGone.code, 'closed')
+
+  // Permission error in stdout JSON with empty stderr must NOT fall back to workspace
+  const permStdout = await openChat(
+    async (args: string[]) => {
+      if (args[0] === 'bot') throw failStdout('consumer_fenced', 'This command runs as another session.')
+      throw new Error('must not fall back on permission stdout error')
+    },
+    open,
+    'chat-1',
+    '매니저'
+  )
+  assert.equal(permStdout.opened, false)
+  assert.equal(permStdout.code, 'permission')
+  assert.match(permStdout.reason ?? '', /consumer_fenced/)
+
+  // Generic CLI error in stdout JSON with empty stderr must NOT fall back to workspace
+  const cliStdout = await openChat(
+    async (args: string[]) => {
+      if (args[0] === 'bot') throw failStdout('runtime_unavailable', 'Orca runtime is starting.')
+      throw new Error('must not fall back on generic CLI stdout error')
+    },
+    open,
+    'chat-1',
+    '매니저'
+  )
+  assert.equal(cliStdout.opened, false)
+  assert.equal(cliStdout.code, 'cli_error')
+  assert.match(cliStdout.reason ?? '', /runtime_unavailable/)
 })
 
 test("a snooze kept here holds until its date and wins over Orca's earlier one; an ended one is ignored", async () => {
@@ -254,7 +322,53 @@ test('blocks sending and marks stale when the open question changed before submi
   assert.ok(calls.every((args) => args[0] !== 'orchestration'))
 })
 
-test('surfaces sender rejection or CLI failure cleanly without crashing, and omits --from in injected sessions', async () => {
+test('cached detail questionEventId prevents submitting an old detail against a newer board question', async () => {
+  const { answerItem } = await import('./worker')
+  const cachedDetail = await showItem(
+    async () =>
+      envelope({
+        item: {
+          description: null,
+          question: {
+            eventId: 'e100',
+            text: 'Question A?',
+            decisions: [{ question: 'Question A?', replies: [{ label: 'Yes', recommended: true }] }]
+          }
+        },
+        events: []
+      }),
+    5
+  )
+  assert.equal(cachedDetail.questionEventId, 'e100')
+
+  const calls: string[][] = []
+  const latestRunner = async (args: string[]) => {
+    calls.push(args)
+    if (args[0] === 'bot')
+      return envelope({
+        item: {
+          status: 'needs_you',
+          title: 'T',
+          owner: { name: 'Cofounder' },
+          question: { eventId: 'e200', text: 'Question B?' }
+        }
+      })
+    throw new Error('must never send stale cached detail')
+  }
+  const result = await answerItem(
+    latestRunner,
+    5,
+    [{ question: cachedDetail.decisions[0]!.question, reply: 'Yes' }],
+    null,
+    cachedDetail.questionEventId,
+    {}
+  )
+  assert.equal(result.sent, false)
+  assert.equal(result.stale, true)
+  assert.ok(calls.every((args) => args[0] !== 'orchestration'))
+})
+
+test('surfaces sender rejection or CLI failure cleanly without crashing (including stdout JSON envelopes), and omits --from in injected sessions', async () => {
   const { answerItem } = await import('./worker')
   const calls: string[][] = []
   const failingRunner = async (args: string[]) => {
@@ -263,12 +377,19 @@ test('surfaces sender rejection or CLI failure cleanly without crashing, and omi
       return envelope({
         item: { status: 'needs_you', title: 'T', owner: { name: 'Cofounder' }, question: { eventId: 'e1' } }
       })
-    throw new Error('consumer_fenced: drop --from')
+    throw commandFailure(
+      'orca',
+      Object.assign(new Error('Command failed'), { code: '1' }),
+      JSON.stringify({ ok: false, error: { code: 'consumer_fenced', message: 'Drop --from: session fenced.' } }),
+      '',
+      20_000
+    )
   }
   const failed = await answerItem(failingRunner, 5, [{ question: 'Q', reply: 'Oui' }], null, 'e1', {})
   assert.equal(failed.sent, false)
   assert.equal(failed.stale, undefined)
   assert.match(failed.error ?? '', /consumer_fenced/)
+  assert.match(failed.error ?? '', /session fenced/)
 
   const sessionCalls: string[][] = []
   const sessionRunner = async (args: string[]) => {

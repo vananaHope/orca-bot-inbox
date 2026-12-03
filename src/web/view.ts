@@ -3,7 +3,7 @@ import { ageLabel, applyFilters, choices, groupItems, isSnoozed, needsYou, whenL
 import { language, t } from '../i18n'
 
 export { isSnoozed }
-import type { Board, BotItem, ItemStatus, LinkedPr } from '../protocol'
+import type { Board, BotItem, ItemDetail, ItemStatus, LinkedPr } from '../protocol'
 
 /** Rows shown before "Show N more": more for what waits on you, so the folded headers stay near. */
 export const ROW_CAP = 6
@@ -105,6 +105,31 @@ export function buildView(board: Board, chosen: Choices): View {
     groups,
     empty: groups.length ? null : board.items.length ? 'filtered' : 'none'
   }
+}
+
+/** Whether a cached detail still matches the board item's current open question eventId. */
+export function isDetailFresh(detail: Pick<ItemDetail, 'questionEventId'>, item: Pick<BotItem, 'questionId'>): boolean {
+  return detail.questionEventId === (item.questionId ?? '')
+}
+
+/** Drops cached details whose questionEventId no longer matches the latest board items. */
+export function pruneStaleDetails<T extends { status: string; detail?: Pick<ItemDetail, 'questionEventId'> }>(
+  details: Record<number, T>,
+  items: readonly Pick<BotItem, 'number' | 'questionId'>[]
+): Record<number, T> {
+  const byNumber = new Map(items.map((item) => [item.number, item]))
+  let changed = false
+  const next: Record<number, T> = {}
+  for (const [key, entry] of Object.entries(details)) {
+    const number = Number(key)
+    const item = byNumber.get(number)
+    if (entry.status === 'ready' && entry.detail && (!item || !isDetailFresh(entry.detail, item))) {
+      changed = true
+      continue
+    }
+    next[number] = entry
+  }
+  return changed ? next : details
 }
 
 /** What a row says it waits on: the bot's question, else its waits-on note. */

@@ -1,7 +1,17 @@
 import { assert, test } from 'orca/testing'
 import type { Board, LinkedPr } from '../protocol'
 import { DAY, NOW, inLanguage, item } from '../test-fixtures'
-import { buildView, DEFAULT_OPEN, moreLabel, NEEDS_YOU_CAP, prSummary, ROW_CAP, snoozeChoices } from './view'
+import {
+  buildView,
+  DEFAULT_OPEN,
+  isDetailFresh,
+  moreLabel,
+  NEEDS_YOU_CAP,
+  pruneStaleDetails,
+  prSummary,
+  ROW_CAP,
+  snoozeChoices
+} from './view'
 
 const board = (items: Board['items'], avatars: Board['avatars'] = {}): Board => ({
   loadedAt: NOW,
@@ -181,4 +191,22 @@ test('the English header counts with plurals, and the folds and snoozes read in 
       ]
     )
   })
+})
+
+test('stale cached details are detected and pruned when the board item moves to a new question eventId', () => {
+  const oldDetail = { questionEventId: 'e100' }
+  const freshDetail = { questionEventId: 'e200' }
+  const updatedBoardItems = [item({ number: 1, questionId: 'e200' }), item({ number: 2, questionId: 'e200' })]
+  assert.equal(isDetailFresh(oldDetail, updatedBoardItems[0]!), false)
+  assert.equal(isDetailFresh(freshDetail, updatedBoardItems[1]!), true)
+
+  const cached: Record<number, { status: string; detail?: { questionEventId: string } }> = {
+    1: { status: 'ready', detail: oldDetail },
+    2: { status: 'ready', detail: freshDetail },
+    3: { status: 'loading' }
+  }
+  const pruned = pruneStaleDetails(cached, updatedBoardItems)
+  assert.equal(1 in pruned, false)
+  assert.equal(pruned[2]?.detail?.questionEventId, 'e200')
+  assert.equal(pruned[3]?.status, 'loading')
 })

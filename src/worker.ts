@@ -7,7 +7,7 @@ import { toItemDetail } from './detail.ts'
 import { resolveLanguage, setLanguage, t } from './i18n.ts'
 import type { Board, BotItem, ItemDetail } from './protocol.ts'
 import { botAvatars } from './server/avatars.ts'
-import { run } from './server/exec.ts'
+import { CommandError, parseJsonErrorEnvelope, run } from './server/exec.ts'
 
 /** Pages of 100, the CLI's maximum; a bot past this many open items is cut short. */
 const PAGE = 100
@@ -18,12 +18,33 @@ type Runner = (args: string[]) => Promise<string>
 
 const orcaCli: Runner = (args) => run('orca', args)
 
-type Envelope<T> = { ok?: boolean; result?: T; error?: { message?: string } }
+type Envelope<T> = { ok?: boolean; result?: T; error?: { code?: string; message?: string } }
 
 async function cli<T>(runner: Runner, args: string[]): Promise<T> {
   const parsed = JSON.parse(await runner([...args, '--json'])) as Envelope<T>
-  if (parsed.ok === false || parsed.result === undefined) throw new Error(parsed.error?.message ?? 'no result')
+  if (parsed.ok === false || parsed.result === undefined) {
+    const message = parsed.error?.message ?? 'no result'
+    throw new CommandError(message, { errorCode: parsed.error?.code, errorMessage: parsed.error?.message })
+  }
   return parsed.result
+}
+
+function extractCliError(failure: unknown): { code: string; message: string; combined: string } {
+  if (failure instanceof CommandError) {
+    const parsed = parseJsonErrorEnvelope(failure.stdout) ?? parseJsonErrorEnvelope(failure.stderr)
+    const code = failure.errorCode ?? parsed?.code ?? ''
+    const message = failure.errorMessage ?? parsed?.message ?? failure.message
+    return {
+      code,
+      message,
+      combined: [code, message, failure.stderr, failure.stdout].filter(Boolean).join(' ')
+    }
+  }
+  const raw = failure instanceof Error ? failure.message : String(failure)
+  const parsed = parseJsonErrorEnvelope(raw)
+  const code = parsed?.code ?? ''
+  const message = parsed?.message ?? raw
+  return { code, message, combined: [code, message].filter(Boolean).join(' ') }
 }
 
 async function botNames(runner: Runner): Promise<string[]> {
@@ -149,7 +170,8 @@ export async function answerItem(
   try {
     await cli(runner, args)
   } catch (failure) {
-    const cause = failure instanceof Error ? failure.message : String(failure)
+    const info = extractCliError(failure)
+    const cause = info.code && !info.message.includes(info.code) ? `${info.code}: ${info.message}` : info.message
     const message = t().sendFailedOpenChat(cause)
     return { sent: false, reason: message, error: message }
   }
@@ -167,7 +189,7 @@ export type OpenChatResult = {
 const normalizeSessionId = (id: string) => id.replace(/^chat:/, '').replace(/^orca_session_id:/, '')
 
 const PERMISSION_ERROR = /permission|denied|forbidden|unauthori|refus|fenced|consent/i
-const CLOSED_CHAT_ERROR = /closed|archived|not open|not found|unknown chat|no longer/i
+const CLOSED_CHAT_ERROR = /has no open chat|closed|archived|not open|not found|unknown chat|no longer/i
 
 async function openWorkspaceFallback(
   runner: Runner,
@@ -224,14 +246,17 @@ export async function openChat(
       if (typeof reopened?.chatId === 'string' && reopened.focused === true) return { opened: true }
       return { opened: false, code: 'cli_error', reason: t().chatCliFailed('unexpected response') }
     } catch (failure) {
-      const cause = failure instanceof Error ? failure.message : String(failure)
-      if (PERMISSION_ERROR.test(cause))
+      const info = extractCliError(failure)
+      if (PERMISSION_ERROR.test(info.code) || PERMISSION_ERROR.test(info.combined)) {
+        const cause = info.code && !info.message.includes(info.code) ? `${info.code}: ${info.message}` : info.message
         return { opened: false, code: 'permission', reason: t().chatPermissionDenied(cause) }
-      if (CLOSED_CHAT_ERROR.test(cause)) {
+      }
+      if (CLOSED_CHAT_ERROR.test(info.combined)) {
         if (await openWorkspaceFallback(runner, open, target, ownerBot))
           return { opened: true, code: 'closed', reason: t().chatClosedOpenedWorkspace }
         return { opened: false, code: 'closed', reason: t().chatClosed }
       }
+      const cause = info.code && !info.message.includes(info.code) ? `${info.code}: ${info.message}` : info.message
       return { opened: false, code: 'cli_error', reason: t().chatCliFailed(cause) }
     }
   }

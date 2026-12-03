@@ -1,5 +1,5 @@
 import { assert, test } from 'orca/testing'
-import { buildEnv, CommandError, resolveCommand } from './exec'
+import { buildEnv, CommandError, commandFailure, parseJsonErrorEnvelope, resolveCommand } from './exec'
 
 test('on Windows, prefers LOCALAPPDATA orca.exe and skips POSIX scripts and .cmd shims', () => {
   const files = new Set([
@@ -125,4 +125,44 @@ test('on macOS and Linux, keeps PATH and Orca.app binary lookup without .exe', (
     }),
     '/home/alice/.local/bin/orca'
   )
+})
+
+test('commandFailure preserves stdout JSON error envelopes when stderr is empty', () => {
+  const closedStdout = JSON.stringify({
+    ok: false,
+    error: {
+      code: 'invalid_argument',
+      message: '매니저 has no open chat chat-999. `orca bot chats --bot 매니저` lists them.'
+    }
+  })
+  const err = commandFailure(
+    'orca',
+    Object.assign(new Error('Command failed'), { code: '1' }),
+    closedStdout,
+    '',
+    20_000
+  )
+  assert.ok(err instanceof CommandError)
+  assert.equal(err.errorCode, 'invalid_argument')
+  assert.equal(err.errorMessage, '매니저 has no open chat chat-999. `orca bot chats --bot 매니저` lists them.')
+  assert.equal(err.message, err.errorMessage)
+  assert.equal(err.stdout, closedStdout)
+  assert.equal(err.stderr, '')
+
+  const fencedStdout = JSON.stringify({
+    ok: false,
+    error: { code: 'consumer_fenced', message: 'Drop --from: this session already acts as itself.' }
+  })
+  const fenced = commandFailure(
+    'orca',
+    Object.assign(new Error('Command failed'), { code: '1' }),
+    fencedStdout,
+    '',
+    20_000
+  )
+  assert.equal(fenced.errorCode, 'consumer_fenced')
+  assert.equal(fenced.message, 'Drop --from: this session already acts as itself.')
+
+  assert.deepEqual(parseJsonErrorEnvelope('{"error":"plain failure"}'), { message: 'plain failure' })
+  assert.equal(parseJsonErrorEnvelope('not json'), null)
 })

@@ -119,9 +119,95 @@ export function resolveCommand(command: string, options: ResolveOptions = {}): s
   return found ?? command
 }
 
-export class CommandError extends Error {}
+export type CommandErrorDetails = {
+  stdout?: string
+  stderr?: string
+  exitCode?: number | string | null
+  errorCode?: string
+  errorMessage?: string
+}
 
-/** Runs a CLI and rejects with its first stderr line, so the panel can say why. */
+export class CommandError extends Error {
+  readonly stdout: string
+  readonly stderr: string
+  readonly exitCode: number | string | null
+  readonly errorCode?: string
+  readonly errorMessage?: string
+
+  constructor(message: string, details: CommandErrorDetails = {}) {
+    super(message)
+    this.name = 'CommandError'
+    this.stdout = details.stdout ?? ''
+    this.stderr = details.stderr ?? ''
+    this.exitCode = details.exitCode ?? null
+    this.errorCode = details.errorCode
+    this.errorMessage = details.errorMessage
+  }
+}
+
+/** Extracts `{ code, message }` from an Orca CLI `--json` error envelope printed to stdout or stderr. */
+export function parseJsonErrorEnvelope(text: string): { code?: string; message?: string } | null {
+  const trimmed = text.trim()
+  if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return null
+  try {
+    const parsed = JSON.parse(trimmed) as {
+      ok?: unknown
+      error?: unknown
+      message?: unknown
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
+    if (typeof parsed.error === 'string' && parsed.error.trim()) {
+      return { message: parsed.error.trim() }
+    }
+    if (parsed.error && typeof parsed.error === 'object' && !Array.isArray(parsed.error)) {
+      const err = parsed.error as { code?: unknown; message?: unknown }
+      const code = typeof err.code === 'string' && err.code.trim() ? err.code.trim() : undefined
+      const message = typeof err.message === 'string' && err.message.trim() ? err.message.trim() : undefined
+      if (code || message) return { code, message }
+    }
+    if (parsed.ok === false && typeof parsed.message === 'string' && parsed.message.trim()) {
+      return { message: parsed.message.trim() }
+    }
+    return null
+  } catch {
+    return null
+  }
+}
+
+/** Builds a structured CommandError preserving both stdout and stderr (including stdout JSON error envelopes). */
+export function commandFailure(
+  command: string,
+  error: NodeJS.ErrnoException & { killed?: boolean },
+  stdout: string,
+  stderr: string,
+  timeoutMs: number
+): CommandError {
+  const code = error.code
+  const envelope = parseJsonErrorEnvelope(stdout) ?? parseJsonErrorEnvelope(stderr)
+  const stderrLine = stderr
+    .trim()
+    .split('\n')
+    .find((line) => line.trim())
+  const stdoutLine = stdout
+    .trim()
+    .split('\n')
+    .find((line) => line.trim())
+  const cause =
+    code === 'ENOENT'
+      ? `${command} is not installed or not on the PATH`
+      : error.killed
+        ? `${command} timed out after ${timeoutMs} ms`
+        : (envelope?.message ?? stderrLine ?? stdoutLine ?? error.message)
+  return new CommandError(cause, {
+    stdout,
+    stderr,
+    exitCode: code ?? null,
+    errorCode: envelope?.code,
+    errorMessage: envelope?.message
+  })
+}
+
+/** Runs a CLI and rejects with a structured CommandError preserving stderr and stdout JSON envelopes. */
 export function run(command: string, args: string[], input?: string, timeoutMs = 20_000): Promise<string> {
   return new Promise((resolve, reject) => {
     let executable: string
@@ -142,17 +228,9 @@ export function run(command: string, args: string[], input?: string, timeoutMs =
       },
       (error, stdout, stderr) => {
         if (!error) return resolve(stdout)
-        const code = (error as NodeJS.ErrnoException).code
-        const cause =
-          code === 'ENOENT'
-            ? `${command} is not installed or not on the PATH`
-            : error.killed
-              ? `${command} timed out after ${timeoutMs} ms`
-              : (stderr
-                  .trim()
-                  .split('\n')
-                  .find((line) => line.trim()) ?? error.message)
-        reject(new CommandError(cause))
+        reject(
+          commandFailure(command, error as NodeJS.ErrnoException & { killed?: boolean }, stdout, stderr, timeoutMs)
+        )
       }
     )
     if (input !== undefined) child.stdin?.end(input)
