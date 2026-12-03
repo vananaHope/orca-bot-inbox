@@ -27,8 +27,8 @@ async function cli<T>(runner: Runner, args: string[]): Promise<T> {
 }
 
 async function botNames(runner: Runner): Promise<string[]> {
-  const { bots } = await cli<{ bots?: { name?: unknown }[] }>(runner, ['bot', 'list'])
-  return (bots ?? []).flatMap((bot) => (typeof bot.name === 'string' ? [bot.name] : []))
+  const { bots } = await cli<{ bots?: { name?: unknown; server?: unknown }[] }>(runner, ['bot', 'list'])
+  return (bots ?? []).flatMap((bot) => (typeof bot.name === 'string' && !bot.server ? [bot.name] : []))
 }
 
 async function openItems(runner: Runner, bot: string): Promise<{ items: BotItem[]; cut: boolean }> {
@@ -119,7 +119,7 @@ export async function answerItem(
     '--to',
     `bot:${bot}`,
     '--type',
-    'status',
+    'handoff',
     '--item',
     String(number),
     '--subject',
@@ -132,20 +132,34 @@ export async function answerItem(
 
 type OpenWorkspace = (workspaceId: string) => Promise<unknown>
 
+const normalizeSessionId = (id: string) => id.replace(/^chat:/, '').replace(/^orca_session_id:/, '')
+
 /** The chat's workspace, as `orca agent list` names it, shown in Orca: the person answers there. */
 export async function openChat(
   runner: Runner,
   open: OpenWorkspace,
   chatId: string
 ): Promise<{ opened: boolean; reason?: string }> {
+  const target = normalizeSessionId(chatId)
   const { agents } = await cli<{ agents?: { orcaSessionId?: unknown; worktreeId?: unknown }[] }>(runner, [
     'agent',
     'list'
   ])
-  const workspaceId = agents?.find((agent) => agent.orcaSessionId === chatId)?.worktreeId
-  if (typeof workspaceId !== 'string') return { opened: false, reason: t().chatGone }
-  await open(workspaceId)
-  return { opened: true }
+  const workspaceId = agents?.find(
+    (agent) => typeof agent.orcaSessionId === 'string' && normalizeSessionId(agent.orcaSessionId) === target
+  )?.worktreeId
+  if (typeof workspaceId === 'string') {
+    await open(workspaceId)
+    return { opened: true }
+  }
+  // A chat whose tab was dropped after a restart is not in `agent list`; reopen and focus it via `bot chats open`.
+  try {
+    const reopened = await cli<{ chatId?: unknown }>(runner, ['bot', 'chats', 'open', chatId, '--focus'])
+    if (typeof reopened?.chatId === 'string') return { opened: true }
+  } catch {
+    // closed or unknown chat
+  }
+  return { opened: false, reason: t().chatGone }
 }
 
 /** Snoozes kept by this plugin, by item number, with the time each one ends. */

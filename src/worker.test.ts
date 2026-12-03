@@ -4,11 +4,20 @@ import { DAY, NOW, inLanguage, item } from './test-fixtures'
 
 const envelope = (result: unknown) => JSON.stringify({ ok: true, result })
 
-test('reads every bot, follows cursors, and names a bot that failed', async () => {
+test('reads every local bot, skips paired-server bots, follows cursors, and names a bot that failed', async () => {
   const calls: string[][] = []
   const runner = async (args: string[]) => {
     calls.push(args)
-    if (args[1] === 'list') return envelope({ bots: [{ name: 'Cofounder' }, { name: 'Broken' }, { name: 'Busy' }] })
+    if (args[1] === 'list')
+      return envelope({
+        bots: [
+          { name: 'Cofounder' },
+          { name: 'Broken' },
+          { name: 'Busy' },
+          { name: 'Remote', server: { name: 'Team', on: 'Team' } },
+          { name: 'Cofounder', server: { name: 'Home', on: 'Home' } }
+        ]
+      })
     const bot = args[args.indexOf('--bot') + 1]
     if (bot === 'Broken') throw new Error('bot not found')
     if (bot === 'Busy') return envelope({ items: [], nextCursor: 'more' })
@@ -27,19 +36,36 @@ test('reads every bot, follows cursors, and names a bot that failed', async () =
   ])
   assert.deepEqual(board.avatars, { Cofounder: 'data:image/svg+xml;base64,AA' })
   assert.ok(calls.every((args) => args.at(-1) === '--json'))
+  assert.ok(calls.every((args) => args[args.indexOf('--bot') + 1] !== 'Remote'))
   assert.ok(
     calls.every((args) => ['list', 'item'].includes(args[1]) && !['set', 'done', 'cancel', 'comment'].includes(args[2]))
   )
 })
 
-test("opens the workspace that holds the item's chat, and says so when it is gone", async () => {
+test("opens the workspace that holds the item's chat, falls back to bot chats open, and says so when gone", async () => {
   const runner = async () =>
     envelope({ agents: [{ orcaSessionId: 'chat-1', worktreeId: 'folder:abc' }, { orcaSessionId: 'other' }] })
   const opened: string[] = []
   const open = async (id: string) => void opened.push(id)
   assert.deepEqual(await openChat(runner, open, 'chat-1'), { opened: true })
-  assert.deepEqual(opened, ['folder:abc'])
+  assert.deepEqual(await openChat(runner, open, 'chat:orca_session_id:chat-1'), { opened: true })
+  assert.deepEqual(opened, ['folder:abc', 'folder:abc'])
   assert.deepEqual(await openChat(runner, open, 'gone'), {
+    opened: false,
+    reason: "Ce chat n'est plus ouvert dans Orca"
+  })
+
+  const calls: string[][] = []
+  const reopenRunner = async (args: string[]) => {
+    calls.push(args)
+    if (args[0] === 'agent') return envelope({ agents: [] })
+    if (args[0] === 'bot' && args[1] === 'chats' && args[2] === 'open' && args[3] === 'dropped-tab')
+      return envelope({ chatId: 'dropped-tab', bot: '매니저', focused: true })
+    throw new Error('chat closed')
+  }
+  assert.deepEqual(await openChat(reopenRunner, open, 'dropped-tab'), { opened: true })
+  assert.deepEqual(calls.at(-1), ['bot', 'chats', 'open', 'dropped-tab', '--focus', '--json'])
+  assert.deepEqual(await openChat(reopenRunner, open, 'closed-tab'), {
     opened: false,
     reason: "Ce chat n'est plus ouvert dans Orca"
   })
@@ -143,7 +169,7 @@ test('an answer goes to the chat that owns the item, only while the item still w
     '--to',
     'bot:Security Officer',
     '--type',
-    'status',
+    'handoff',
     '--item',
     '62'
   ])
