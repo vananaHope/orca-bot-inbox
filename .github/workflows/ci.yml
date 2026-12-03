@@ -3,7 +3,17 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - '.gitignore'
+      - 'LICENSE'
+      - 'assets/**'
   pull_request:
+    paths-ignore:
+      - 'docs/**'
+      - '.gitignore'
+      - 'LICENSE'
+      - 'assets/**'
 
 permissions:
   contents: read
@@ -19,8 +29,23 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
-      # the Orca typings come from the Orca release the plugin is typed against
-      - run: scripts/orca-types.sh .
+      # the Orca typings come from the latest stablyai/orca release
+      - name: Resolve latest Orca release
+        id: orca-release
         env:
-          ORCA_VERSION: 1.4.272
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="$(gh api repos/stablyai/orca/releases/latest --jq '.tag_name // empty')"
+          version="${tag#v}"
+          if [[ -z "${version}" || ! "${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Failed to resolve valid Orca release version from tag '${tag}'"
+            exit 1
+          fi
+          echo "Resolved latest Orca release: ${tag} (ORCA_VERSION=${version})"
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+      - name: Fetch Orca typings
+        run: scripts/orca-types.sh .
+        env:
+          ORCA_VERSION: ${{ steps.orca-release.outputs.version }}
       - run: npm run check

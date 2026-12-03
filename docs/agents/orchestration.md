@@ -52,7 +52,7 @@ vstack 플러그인의 관리자와 맡기기(`v-mode`), 지휘(`orchestrate-iss
 - 타입 검사만: `npm run typecheck` (`node node_modules/typescript/bin/tsc -p .`)
 - 포맷 정리: `npm run format` (`node node_modules/prettier/bin/prettier.cjs --write src README.md`)
 - 로컬 Orca 실시간 개발 확인: `orca plugin dev watch .`
-- CI(`.github/workflows/ci.yml`)는 PR 및 `main` push마다 `ubuntu-latest`(Node 22)에서 `npm ci`, `scripts/orca-types.sh .`(`ORCA_VERSION=1.4.272`), `npm run check`만 실행한다. `npm test`(`orca plugin test .`)는 CI에 포함되지 않으므로 로컬에서 반드시 실행한다.
+- CI(`.github/workflows/ci.yml`)는 PR 및 `main` push마다 `ubuntu-latest`(Node 22)에서 `npm ci`, `stablyai/orca` 최신 릴리스 태그를 자동 조회해 실행하는 `scripts/orca-types.sh .`, `npm run check`만 실행한다. `docs/**`, `.gitignore`, `LICENSE`, `assets/**`만 바뀐 변경에서는 건너뛰며(`README.md` 변경 시에는 실행), `npm test`(`orca plugin test .`)는 CI에 포함되지 않으므로 로컬에서 반드시 실행한다.
 
 ## UI 작업
 
