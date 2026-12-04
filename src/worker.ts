@@ -721,7 +721,12 @@ export default function activate(
           ])
         ].map((bot) => ({ hostId: h.id, bot }))
       )
-    board.webhooks = await hooks.metadata(targets, board.selectedHosts).catch(() => [])
+    try {
+      board.webhooks = await hooks.metadata(targets, board.selectedHosts)
+    } catch {
+      board.webhooks = []
+      board.webhookIndexError = true
+    }
     if (!current() || stopped) return
     const configured = new Set(board.webhooks.filter((w) => w.configured).map(botKey))
     board.items = board.items.map((row) => (configured.has(botKey(row)) ? { ...row, webhookConfigured: true } : row))
@@ -854,7 +859,7 @@ export default function activate(
       known.delete(id)
       pending.remove(id)
       cancelHost(id)
-      closed.clear(id)
+      closed.remove(id)
     },
     log
   )
@@ -1268,7 +1273,7 @@ export default function activate(
     settingsSubscription?.dispose()
     eventSubscription?.dispose()
     cancelHost()
-    closed.clear()
+    closed.remove()
     pending.remove()
   }
   return { refresh: read, dispose: stopWorker }

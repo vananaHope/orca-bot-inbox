@@ -84,7 +84,7 @@ function compactItem(row: BotItem): BotItem {
 }
 export function bridgeBoard(board: Board, bytes = POST_BYTES): Board {
   if (fits(board, bytes)) return board
-  const plain = { ...board, avatars: {}, truncated: true }
+  const plain = { ...board, avatars: {} }
   if (fits(plain, bytes)) return plain
   const out: Board = {
     ...board,

@@ -2,7 +2,15 @@ import { spawnSync } from 'node:child_process'
 import { t } from '../i18n'
 import { test, assert } from 'orca/testing'
 import { item } from '../test-fixtures'
-import { actionPayload, buildWebhookSetupCommand, deliver, redactUrls, validateUrl, WebhookStore } from './webhooks'
+import {
+  actionPayload,
+  buildWebhookSetupCommand,
+  deliver,
+  redactUrls,
+  validateUrl,
+  UnknownDelivery,
+  WebhookStore
+} from './webhooks'
 import { pendingTracker } from './pending'
 
 test('webhook endpoints accept HTTPS or explicit loopback HTTP only and errors mask nested causes', () => {
@@ -29,7 +37,7 @@ test('webhook endpoints accept HTTPS or explicit loopback HTTP only and errors m
   assert.ok(!message.includes('example.org'))
 })
 
-function keyring() {
+function keyring(rejectWrite = (_key: string) => false, rejectDelete = (_key: string) => false) {
   const secrets = new Map<string, string>(),
     storage = new Map<string, Awaited<ReturnType<import('orca/worker').OrcaWorkerApi['storage']['get']>>>(),
     logs: string[] = []
@@ -41,9 +49,11 @@ function keyring() {
         return secrets.get(k) ?? null
       },
       set: async (k, v) => {
+        if (rejectWrite(k)) throw Error('private-path')
         secrets.set(k, v)
       },
       delete: async (k) => {
+        if (rejectDelete(k)) throw Error('private-path')
         secrets.delete(k)
       }
     },
@@ -179,7 +189,10 @@ test('pending actions refresh on four absolute delays, time out at 120s and rele
   pending.start(row, 'comment', 'act_4')
   pending.remove(row.hostId)
   assert.equal(timers.size, 0)
-  pending.start(row, 'comment', 'act_5')
+  pending.start({ ...row, status: 'done' }, 'comment', 'act_5')
+  assert.equal(pending.closedActions(row.hostId).length, 1)
+  timers.get(120000)!()
+  assert.equal(pending.closedActions(row.hostId).length, 0)
   pending.remove()
   assert.equal(timers.size, 0)
 })
@@ -279,6 +292,75 @@ test('a canceled backoff never issues another POST or leaks its abort reason', a
   )
   await new Promise((r) => setImmediate(r))
   control.abort('secret abort reason')
-  await assert.rejects(pending, (e) => e instanceof Error && e.message === t().webhook.aborted)
+  await assert.rejects(pending, (e) => e instanceof UnknownDelivery && e.message === t().webhook.uncertain)
   assert.equal(calls, 1)
+})
+
+test('migration isolates a failed write, retries it and removes the legacy URLs after completion', async () => {
+  let locked = true
+  const { store, secrets, storage } = keyring((key) => locked && key.endsWith(':A'))
+  secrets.set(
+    'actionWebhooks',
+    JSON.stringify({ 'local::A': 'https://a.example/old', 'local::B': 'https://b.example/old' })
+  )
+  assert.equal(await store.lookup('local', 'unconfigured'), undefined)
+  await assert.rejects(store.lookup('local', 'A'))
+  assert.equal(await store.lookup('local', 'B'), 'https://b.example/old')
+  assert.ok(secrets.has('actionWebhooks'))
+  locked = false
+  assert.equal(await store.lookup('local', 'A'), 'https://a.example/old')
+  assert.equal(secrets.has('actionWebhooks'), false)
+  await store.save('local', 'A', '')
+  await store.save('local', 'B', 'https://b.example/new')
+  storage.clear()
+  assert.equal(await store.lookup('local', 'A'), undefined)
+  assert.notEqual(await store.lookup('local', 'B'), 'https://b.example/old')
+})
+test('a failed rotation leaves the old physical secret unusable until replacement succeeds', async () => {
+  let locked = false
+  const { store } = keyring(() => locked)
+  await store.save('local', 'A', 'https://a.example/old')
+  locked = true
+  await assert.rejects(store.save('local', 'A', 'https://a.example/new'))
+  await assert.rejects(store.lookup('local', 'A'))
+  locked = false
+  await store.save('local', 'A', 'https://a.example/new')
+  assert.equal(await store.lookup('local', 'A'), 'https://a.example/new')
+})
+test('cancellation during backoff after a request timeout reports unknown delivery', async () => {
+  const control = new AbortController()
+  let attempts = 0
+  await assert.rejects(
+    deliver(
+      'https://example.org/test',
+      actionPayload(item({ number: 1 }), { bot: 'CEO', number: 1, action: 'done' }),
+      async () => {
+        attempts++
+        throw Error('timeout')
+      },
+      async () => {
+        control.abort()
+        throw Error()
+      },
+      () => AbortSignal.abort(),
+      control.signal
+    ),
+    (e) => e instanceof UnknownDelivery
+  )
+  assert.equal(attempts, 1)
+})
+
+test('existing migrated indexes retry legacy cleanup after a keyring outage', async () => {
+  let locked = true
+  const { store, storage, secrets, logs } = keyring(undefined, () => locked)
+  storage.set('actionWebhookIndex', { bots: {}, removed: [], migrated: true })
+  secrets.set('actionWebhooks', JSON.stringify({ 'local::Deleted': 'https://a.example/old' }))
+  assert.equal(await store.lookup('local', 'Deleted'), undefined)
+  assert.equal(await store.lookup('local', 'Deleted'), undefined)
+  assert.equal(logs.length, 1)
+  locked = false
+  assert.equal(await store.lookup('local', 'Deleted'), undefined)
+  assert.ok(!secrets.has('actionWebhooks'))
+  storage.clear()
+  assert.equal(await store.lookup('local', 'Deleted'), undefined)
 })

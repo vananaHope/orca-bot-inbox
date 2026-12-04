@@ -521,7 +521,11 @@ function Detail({
         return
       }
       if (answer.sent) onDelivery('sent')
-      else onDelivery({ error: answer.error ?? answer.reason ?? strings.notSent })
+      else
+        onDelivery({
+          error:
+            answer.outcome === 'unknown' ? t().webhook.uncertain : (answer.error ?? answer.reason ?? strings.notSent)
+        })
     } catch (failure) {
       onDelivery({ error: failure instanceof Error ? failure.message : String(failure) })
     } finally {
@@ -1200,7 +1204,8 @@ export function App() {
         recordDelivery(item, 'sent')
         say(t().panel.quickSent(item.quickReply!.label, item.bot, item.number))
       } else {
-        const message = answer.error ?? answer.reason ?? t().panel.notSent
+        const message =
+          answer.outcome === 'unknown' ? t().webhook.uncertain : (answer.error ?? answer.reason ?? t().panel.notSent)
         recordDelivery(item, { error: message })
         say(message)
         if (answer.stale) {
@@ -1583,6 +1588,7 @@ export function App() {
       onToggle=${(id: string) => void pickHost(id)}
     />
     ${hostError ? html`<div class="notice danger" role="alert"><strong>${strings.hostsFailed}</strong>${hostError}</div>` : null}
+    ${board.webhookIndexError ? html`<div class="notice" role="status">${t().webhook.read}</div>` : null}
     ${board.truncated ? html`<div class="notice" role="status">${t().truncatedBoard}</div>` : null}
     <${BotStrip} bots=${view.bots} current=${view.bot} onPick=${setBot} />
     ${

@@ -50,6 +50,7 @@ Orca handles connections to paired servers. A configured bot automation handles 
 - Tested on macOS. The mascots are read from the Orca app's own assets; a bot whose mascot cannot be found gets its initials.
 - The bots are read every 30 seconds by default (configurable from 5 to 300 seconds) and once an agent's status settles, so a change made elsewhere can take that long to show.
 - The local handoff fallback delivers a message in the item’s chat. Webhook actions run through the configured automation. An item stays in **Needs you** until Orca records a change.
+- For `done`, `cancel`, `comment` and `reopen`, the worker reads the current item, checks that its state allows the action and sends its current version as `expected_version`. These actions ignore the caller’s `expectedVersion`, so a change since the panel was opened can still be acted on. The automation checks the transmitted version before applying the action.
 - Remote bots show initials. Direct panel delivery requires an action webhook for that host and bot.
 - A bot with more than 500 open items is cut at 500, and the panel says so.
 - Orca manifests cannot be localised, so the panel's title and command stay in English.

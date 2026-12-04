@@ -45,14 +45,14 @@ export function closedCatalog(
     return { done, canceled, complete }
   }
   const cache = new Map<string, { at: number; batch: Batch }>()
-  const lifetimes = new Map<string, AbortController>()
+  const lifetimes = new Map<string, { reads: AbortController; selected: boolean }>()
   function lifetime(id: string) {
-    let controller = lifetimes.get(id)
-    if (!controller) {
-      controller = new AbortController()
-      lifetimes.set(id, controller)
+    let host = lifetimes.get(id)
+    if (!host) {
+      host = { reads: new AbortController(), selected: true }
+      lifetimes.set(id, host)
     }
-    return controller.signal
+    return host
   }
   function erase(hostId: string, bot: string) {
     const id = JSON.stringify([hostId, bot])
@@ -95,8 +95,8 @@ export function closedCatalog(
     let truncated = incomplete
     const batches = await Promise.all(
       hosts.map(async (host) => {
-        const selected = lifetime(host.id)
-        const signal = AbortSignal.any([caller, selected, AbortSignal.timeout(12_000)])
+        const membership = lifetime(host.id)
+        const signal = AbortSignal.any([caller, membership.reads.signal, AbortSignal.timeout(12_000)])
         const rows: ClosedItemSummary[] = []
         try {
           const configuredBots = await untilAborted(signal, () => registrations)
@@ -131,11 +131,11 @@ export function closedCatalog(
         } catch {
           truncated = true
         }
-        return { rows, selected }
+        return { rows, membership }
       })
     )
     caller.throwIfAborted()
-    const rows = batches.flatMap((b) => (b.selected.aborted ? [] : b.rows))
+    const rows = batches.flatMap((b) => (b.membership.selected ? b.rows : []))
     const needle = query.query?.trim().toLowerCase() ?? ''
     const filtered = rows.filter((r) =>
       [r.title, r.closeNote, r.bot, r.hostName, r.number].join(' ').toLowerCase().includes(needle)
@@ -156,22 +156,22 @@ export function closedCatalog(
       truncated
     })
   }
-  return {
-    page,
-    counts,
-    clear: (hostId?: string) => {
-      if (hostId !== undefined) {
-        lifetimes.get(hostId)?.abort()
-        lifetimes.delete(hostId)
-        for (const bot of catalogs.get(hostId)?.bots ?? []) erase(hostId, bot)
-        catalogs.delete(hostId)
-        return
-      }
-      for (const controller of lifetimes.values()) controller.abort()
-      lifetimes.clear()
-      cache.clear()
-      catalogs.clear()
-      totals.clear()
+  function clear(hostId?: string) {
+    for (const [id, host] of lifetimes) {
+      if (hostId !== undefined && hostId !== id) continue
+      host.reads.abort()
+      host.reads = new AbortController()
+      for (const bot of catalogs.get(id)?.bots ?? []) erase(id, bot)
+      catalogs.delete(id)
     }
   }
+  function remove(hostId?: string) {
+    clear(hostId)
+    for (const [id, host] of lifetimes) {
+      if (hostId !== undefined && hostId !== id) continue
+      host.selected = false
+      lifetimes.delete(id)
+    }
+  }
+  return { page, counts, clear, remove }
 }

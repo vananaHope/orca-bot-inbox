@@ -30,6 +30,7 @@ test('refresh invalidates folded details and replaces an expanded free question 
   const root = dom.window.document.querySelector<HTMLElement>('#root')!
   const board: Board = {
     truncated: true,
+    webhookIndexError: true,
     items: [item({ hostId: 'rho', number: 14, questionId: 'q' })],
     hosts: [{ id: 'rho', name: 'Rho', reachable: true, readBots: ['Cofounder'] }],
     selectedHosts: ['rho'],
@@ -71,6 +72,7 @@ test('refresh invalidates folded details and replaces an expanded free question 
     render(html`<${App} />`, root)
     await until(() => !!root.querySelector('button.item'))
     assert.ok(root.textContent?.includes(t().truncatedBoard))
+    assert.ok(root.textContent?.includes(t().webhook.read))
     click('button.item')
     await until(() => !!root.textContent?.includes('Original comment'))
     assert.equal(root.querySelectorAll('.fresh').length, 0)
@@ -864,7 +866,7 @@ for (const local of [true, false]) {
 }
 test('a failed send unlocks the draft and a successful retry marks the row until its version changes', async () => {
   const of = mine({ version: 1 })
-  let finish!: (value: { sent: boolean; error?: string }) => void
+  let finish!: (value: { sent: boolean; error?: string; outcome?: 'unknown' }) => void
   await withPanel(
     boardOf([of]),
     {
@@ -891,10 +893,10 @@ test('a failed send unlocks the draft and a successful retry marks the row until
       assert.equal(root.querySelector('.send-answer')?.textContent?.trim(), 'Sending…')
       click('button.item')
       await until(() => !root.querySelector('.detail'))
-      finish({ sent: false, error: 'timeout' })
+      finish({ sent: false, error: 'timeout', outcome: 'unknown' })
       await until(() => !!root.querySelector('.quickbar .send'))
       click('button.item')
-      await until(() => root.querySelector('.detail [role="alert"]')?.textContent === 'timeout')
+      await until(() => root.querySelector('.detail [role="alert"]')?.textContent === t().webhook.uncertain)
       assert.equal(root.querySelector<HTMLInputElement>('input.own')!.value, 'Later')
       click('.send-answer')
       await until(() => sent('item.answer').length === 2)
@@ -1006,7 +1008,10 @@ test('an error can be retried from the row with Enter, survives a version bump, 
   const of = mine({ version: 1 })
   await withPanel(
     boardOf([of]),
-    { 'item.show': () => detailOf(of, { version: 1 }), 'item.answer': () => ({ sent: false, error: 'try again' }) },
+    {
+      'item.show': () => detailOf(of, { version: 1 }),
+      'item.answer': () => ({ sent: false, error: 'try again', outcome: 'unknown' })
+    },
     async ({ root, click, window, press, post, sent, settle }) => {
       click('button.item')
       await until(() => !!root.querySelector('.reply'))
@@ -1026,6 +1031,7 @@ test('an error can be retried from the row with Enter, survives a version bump, 
       await new Promise((resolve) => setTimeout(resolve, 4050))
       assert.equal(sent('item.answer').length, 2)
       assert.equal(sent('item.answer')[1]!.expectedVersion, 1)
+      assert.equal(root.querySelector('.announce')?.textContent, t().webhook.uncertain)
       click('.quickbar .send')
       await until(() => !!root.querySelector('.undo'))
       post(boardOf([{ ...of, questionId: 'next' }]))

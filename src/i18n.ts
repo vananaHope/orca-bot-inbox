@@ -62,7 +62,7 @@ const en = {
   truncatedBoard: 'Some items are hidden because the board reached its display limit.',
   webhook: {
     detail: 'Could not read the current item',
-    uncertain: 'Delivery was canceled in flight. Check the bot chat before retrying.',
+    uncertain: 'Delivery outcome is unknown. Check the bot chat before retrying.',
     url: 'Invalid webhook URL',
     identity: 'Invalid bot identity',
     read: 'Cannot read webhook settings',
@@ -317,7 +317,7 @@ const fr: Strings = {
   truncatedBoard: 'Certaines cartes sont masquées car le tableau a atteint sa limite d’affichage.',
   webhook: {
     detail: 'Lecture de la carte impossible',
-    uncertain: 'Envoi annulé en cours de transmission. Vérifiez le chat du bot avant de réessayer.',
+    uncertain: 'La réception de l’envoi est incertaine. Vérifiez le chat du bot avant de réessayer.',
     url: 'URL de webhook invalide',
     identity: 'Identité du bot invalide',
     read: 'Lecture du webhook impossible',
@@ -560,7 +560,7 @@ const ko: Strings = {
   truncatedBoard: '보드 표시 한도에 도달해 일부 항목을 생략했습니다.',
   webhook: {
     detail: '항목의 최신 상세 정보를 읽을 수 없습니다',
-    uncertain: '전송 도중 취소되어 도착 여부가 불확실합니다. 재시도 전 봇 채팅을 확인하세요.',
+    uncertain: '전송의 도착 여부를 확인할 수 없습니다. 재시도 전 봇 채팅을 확인하세요.',
     url: 'Webhook URL이 올바르지 않습니다',
     identity: '봇 식별자가 올바르지 않습니다',
     read: 'Webhook 설정을 읽을 수 없습니다',

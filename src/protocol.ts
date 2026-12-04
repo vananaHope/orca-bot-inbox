@@ -152,6 +152,7 @@ export type Board = {
   closedCountsComplete?: boolean
   counts?: Record<'needsYou' | 'inProgress' | 'waiting' | 'planned' | 'done' | 'canceled' | 'open', number>
   pendingActions?: PendingAction[]
+  webhookIndexError?: boolean
   webhooks?: WebhookInfo[]
   pollIntervalSec?: number
   hosts: HostInfo[]

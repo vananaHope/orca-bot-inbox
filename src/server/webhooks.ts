@@ -37,13 +37,19 @@ function secretKey(hostId: string, bot: string) {
 }
 type Target = { hostId: string; bot: string }
 type Index = {
-  bots: Record<string, Target & { preview: string; updating?: boolean }>
+  bots: Record<string, Target & { preview: string; updating?: boolean; migrating?: boolean }>
   migrated: boolean
+  legacyCleaned?: boolean
   removed: string[]
 }
 const INDEX = 'actionWebhookIndex'
 export class WebhookStore {
   private queue = serialQueue()
+  private failures = new Set<string>()
+  private failed(key: string) {
+    if (!this.failures.has(key)) this.log(t().webhook.read)
+    this.failures.add(key)
+  }
   constructor(
     private secrets: OrcaWorkerApi['secrets'],
     private storage: Pick<OrcaWorkerApi['storage'], 'get' | 'set'>,
@@ -53,54 +59,83 @@ export class WebhookStore {
     const stored = await this.storage.get(INDEX)
     return structuredClone((stored as Index | null) ?? { bots: {}, migrated: false, removed: [] })
   }
+  private async cleanLegacy(index: Index) {
+    if (index.legacyCleaned) return index
+    try {
+      await this.secrets.delete('actionWebhooks')
+      index.legacyCleaned = true
+      await this.storage.set(INDEX, index)
+      this.failures.delete('legacy-cleanup')
+    } catch {
+      this.failed('legacy-cleanup')
+    }
+    return index
+  }
   private async index(): Promise<Index> {
     const index = await this.storedIndex()
-    if (index.migrated) return index
+    if (index.migrated) return this.cleanLegacy(index)
     let legacy: unknown
+    let legacyRaw: string | null
     try {
-      legacy = JSON.parse((await this.secrets.get('actionWebhooks')) ?? '{}')
+      legacyRaw = await this.secrets.get('actionWebhooks')
+      legacy = JSON.parse(legacyRaw ?? '{}')
+      this.failures.delete('legacy')
     } catch {
-      this.log(t().webhook.read)
+      this.failed('legacy')
       return index
     }
     if (!legacy || typeof legacy !== 'object' || Array.isArray(legacy)) return index
+    let complete = true
     for (const [pair, raw] of Object.entries(legacy)) {
       const parts = pair.split('::').map((s) => s.replaceAll('%3A', ':').replaceAll('%25', '%'))
       if (parts.length !== 2 || !parts[0]?.trim() || !parts[1]?.trim()) continue
       const [hostId, bot] = parts as [string, string]
       const id = secretKey(hostId, bot)
-      if (index.bots[id] || index.removed.includes(id)) continue
+      if ((index.bots[id] && !index.bots[id].migrating) || index.removed.includes(id)) continue
       let preview: string
       try {
         preview = validateUrl(raw).origin + '/…'
       } catch {
         continue
       }
-      await this.secrets.set(id, raw)
-      index.bots[id] = { hostId, bot, preview }
+      try {
+        await this.secrets.set(id, raw)
+        this.failures.delete('migration:' + id)
+        index.bots[id] = { hostId, bot, preview }
+      } catch {
+        this.failed('migration:' + id)
+        index.bots[id] = { hostId, bot, preview, migrating: true }
+        complete = false
+      }
     }
-    index.migrated = true
-    index.removed = []
+    index.migrated = complete
+    if (complete) {
+      index.removed = []
+      index.legacyCleaned = legacyRaw === null
+    }
     await this.storage.set(INDEX, index)
-    return index
+    return complete ? this.cleanLegacy(index) : index
   }
   private async readIndex() {
     try {
-      return await this.queue(() => this.index())
+      const index = await this.queue(() => this.index())
+      this.failures.delete(INDEX)
+      return index
     } catch {
-      this.log(t().webhook.read)
+      this.failed(INDEX)
       throw new WebhookFailure(t().webhook.read)
     }
   }
   private async read(id: string, registration: Index['bots'][string]) {
     try {
-      if (registration.updating) throw new Error()
+      if (registration.updating || registration.migrating) throw new Error()
       const raw = await this.secrets.get(id)
       if (!raw) throw new Error()
       validateUrl(raw)
+      this.failures.delete(id)
       return raw
     } catch {
-      this.log(t().webhook.read)
+      this.failed(id)
       throw new WebhookFailure(t().webhook.read)
     }
   }
@@ -125,8 +160,9 @@ export class WebhookStore {
         if (reg) {
           try {
             preview = validateUrl(reg.preview).origin + '/…'
+            this.failures.delete('preview:' + id)
           } catch {
-            this.log(t().webhook.read)
+            this.failed('preview:' + id)
           }
         }
         return {
@@ -245,17 +281,22 @@ export async function deliver(
   validateUrl(url)
   const body = JSON.stringify(payload)
   let error = t().webhook.network
+  let attempted = false
+  const canceled = () =>
+    attempted ? new UnknownDelivery(t().webhook.uncertain) : new WebhookFailure(t().webhook.aborted)
   for (const delay of RETRY_DELAYS_MS) {
-    if (signal.aborted) throw new WebhookFailure(t().webhook.aborted)
+    if (signal.aborted) throw canceled()
     if (delay)
       try {
         await sleep(delay, signal)
       } catch {
-        throw new WebhookFailure(t().webhook.aborted)
+        throw canceled()
       }
+    if (signal.aborted) throw canceled()
     const attempt = AbortSignal.any([signal, timeout(REQUEST_TIMEOUT_MS)])
     let response: Response
     try {
+      attempted = true
       response = await request(url, {
         method: 'POST',
         redirect: 'manual',

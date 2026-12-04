@@ -1,5 +1,6 @@
+import { WebhookFailure } from './server/webhooks'
 import { bridgeBoard, bridgeClosed, measureBridgePayload } from './server/bridge'
-import { assert, test, mountWorker, mockHost, hostError } from 'orca/testing'
+import { assert, test as registerTest, mountWorker, mockHost, hostError } from 'orca/testing'
 import type { OrcaWorkerApi } from 'orca/worker'
 import activate, { loadHost, waitingOnYou } from './worker'
 import { CommandError } from './server/exec'
@@ -23,6 +24,23 @@ function gate() {
   let release!: () => void
   const promise = new Promise<void>((resolve) => (release = resolve))
   return { promise, release }
+}
+
+// Orca's test API has no timeout option. Bound scenarios that wait on an injected transport.
+function test(name: string, run: () => unknown) {
+  return registerTest(name, async () => {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      await Promise.race([
+        run(),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error('Test timed out: ' + name)), 10000)
+        })
+      ])
+    } finally {
+      clearTimeout(timer)
+    }
+  })
 }
 function fixture() {
   const state = {
@@ -1838,15 +1856,30 @@ test('a late completion from a deselected host cannot replace a newer action aft
 test('configured bot secret errors stay visible and block fallback, while blank identities cannot send or delete', async () => {
   const f = fixture()
   let failed = false
-  const { worker, poll, host } = await harness(f, (api) => {
-    const get = api.secrets.get
-    api.secrets.get = async (key) => {
-      if (failed) throw Error('private-keyring-error')
-      return get(key)
+  let deliveries = 0
+  const { worker, poll, host } = await harness(
+    f,
+    (api) => {
+      const get = api.secrets.get
+      api.secrets.get = async (key) => {
+        if (failed) throw Error('private-keyring-error')
+        return get(key)
+      }
+    },
+    {
+      request: async () => {
+        deliveries++
+        return new Response(null, { status: 204 })
+      }
     }
-  })
+  )
   await poll()
   await worker.request('webhook.save', { hostId: 'local', bot: 'CEO', url: 'https://example.org/secret' })
+  assert.equal(
+    (await worker.request('item.action', { hostId: 'local', bot: 'Another', number: 14, action: 'done' })).error,
+    'Unknown bot or item'
+  )
+  assert.equal(deliveries, 0)
   failed = true
   const board = await worker.request('board.load', { refresh: true })
   assert.equal(board.webhooks?.[0]?.secretError, true)
@@ -1854,6 +1887,8 @@ test('configured bot secret errors stay visible and block fallback, while blank 
   assert.ok(worker.logs.some((line) => String(line).includes('Cannot read webhook settings')))
   assert.equal((await worker.request('item.answer', answer)).error, 'Cannot read webhook settings')
   assert.ok(!f.state.calls.some((args) => args[0] === 'orchestration'))
+  await poll()
+  assert.equal(worker.logs.filter((line) => String(line).includes('Cannot read webhook settings')).length, 1)
   for (const [hostId, bot] of [
     ['local', ' '],
     ['  ', 'CEO']
@@ -2204,6 +2239,20 @@ test('action error classification masks unexpected transport messages and suppli
   await worker.request('webhook.save', { hostId: 'local', bot: 'CEO', url: 'https://example.org/secret' })
   const result = await worker.request('item.action', { bot: 'CEO', number: 14, action: 'done' })
   assert.equal(result.error, 'Webhook connection failed')
+  const { worker: masked, poll: refresh } = await harness(f, undefined, {
+    request: async () =>
+      ({
+        get body() {
+          throw new WebhookFailure('Denied https://example.org/private')
+        }
+      }) as unknown as Response
+  })
+  await refresh()
+  await masked.request('webhook.save', { hostId: 'local', bot: 'CEO', url: 'https://example.org/test' })
+  assert.equal(
+    (await masked.request('item.action', { bot: 'CEO', number: 14, action: 'done' })).error,
+    'Denied [redacted-url]'
+  )
 })
 
 test('the same compact board preserves a trailing decision, registrations, pending actions and controls', async () => {
@@ -2286,7 +2335,12 @@ test('preflight and history deadlines interrupt stalled CLI calls within their s
     assert.ok(showSignal?.aborted)
     assert.equal((await action).error, 'Webhook timed out')
     const history = worker.request('items.closed', null)
-    await historyStarted.promise
+    await Promise.race([
+      historyStarted.promise,
+      history.then(() => {
+        throw Error('History finished before reading')
+      })
+    ])
     historyDeadline.abort()
     assert.ok(historySignal?.aborted)
     assert.equal((await history).truncated, true)
@@ -2352,4 +2406,81 @@ test('a delayed confirmed answer cannot replace a newer confirmed question recei
   await settle()
   assert.equal((host.data().storage.answers as Record<string, { question: string }>)['14']?.question, 'new')
   assert.equal((await send()).sent, false)
+})
+
+test('a finished closed batch survives invalidation and is omitted after deselection while another host loads', async () => {
+  for (const deselect of [false, true]) {
+    const f = fixture(),
+      base = f.runner,
+      remoteStarted = gate(),
+      release = gate()
+    f.runner = async (args, ...rest) => {
+      if (!args.includes('--status')) return base(args, ...rest)
+      if (argsFor(args, 'environment')) {
+        remoteStarted.release()
+        await release.promise
+      }
+      return envelope({ items: [{ number: 1, status: 'done', title: 'closed' }] })
+    }
+    const { worker, poll, dispose } = await harness(f, undefined, {
+      request: async () => new Response(null, { status: 204 })
+    })
+    try {
+      await poll()
+      await worker.request('hosts.select', { hostIds: ['local', remote] })
+      await worker.request('webhook.save', { hostId: 'local', bot: 'CEO', url: 'https://example.org/test' })
+      await worker.request('items.closed', { hostIds: ['local'] })
+      const page = worker.request('items.closed', {})
+      await remoteStarted.promise
+      await settle()
+      if (deselect) await worker.request('hosts.select', { hostIds: [remote] })
+      else assert.equal((await worker.request('item.action', { number: 14, bot: 'CEO', action: 'done' })).sent, true)
+      release.release()
+      const result = await page
+      assert.equal(
+        result.items.some((row) => row.hostId === 'local'),
+        !deselect
+      )
+      assert.equal(result.total, deselect ? 1 : 2)
+      assert.equal(result.truncated, false)
+    } finally {
+      release.release()
+      dispose()
+    }
+  }
+})
+test('index outages appear on the board until recovery and avatar-only trimming keeps all rows', async () => {
+  let failed = false
+  const { worker, poll } = await harness(fixture(), (api) => {
+    const get = api.storage.get
+    api.storage.get = async (key) => {
+      if (failed && key === 'actionWebhookIndex') throw Error('private error')
+      return get(key)
+    }
+  })
+  await poll()
+  failed = true
+  assert.equal((await poll()).webhookIndexError, true)
+  assert.equal((await poll()).webhookIndexError, true)
+  assert.equal(worker.logs.filter((line) => String(line).includes('Cannot read webhook settings')).length, 1)
+  failed = false
+  const board = await poll()
+  assert.ok(!board.webhookIndexError)
+  const compact = bridgeBoard({ ...board, avatars: { CEO: 'x'.repeat(300000) } })
+  assert.deepEqual(compact.items, board.items)
+  assert.deepEqual(compact.avatars, {})
+  assert.ok(!compact.truncated)
+})
+test('a failed migration for another bot permits the local chat handoff', async () => {
+  const f = fixture()
+  const { worker, poll } = await harness(f, (api) => {
+    api.secrets.get = async (key) =>
+      key === 'actionWebhooks' ? JSON.stringify({ 'local::Other': 'https://example.org/old' }) : null
+    api.secrets.set = async () => {
+      throw Error('locked')
+    }
+  })
+  await poll()
+  assert.equal((await worker.request('item.answer', answer)).sent, true)
+  assert.ok(f.state.calls.some((args) => args[0] === 'orchestration'))
 })
