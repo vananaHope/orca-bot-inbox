@@ -896,11 +896,14 @@ test('a failed send unlocks the draft and a successful retry marks the row until
       click('button.item')
       await until(() => !root.querySelector('.detail'))
       finish({ sent: false, error: 'timeout', outcome: 'unknown' })
-      await until(() => !!root.querySelector('.quickbar .send'))
+      await until(() => !!root.querySelector('.row-note.error'))
+      // an answer that may have arrived is not offered again in one gesture from the row
+      assert.equal(root.querySelector('.quickbar .send'), null)
       click('button.item')
       await until(() => root.querySelector('.detail [role="alert"]')?.textContent === t().webhook.uncertain)
       assert.equal(root.querySelector<HTMLInputElement>('input.own')!.value, 'Later')
       assert.equal(sent('item.answer').length, 1)
+      assert.equal(root.querySelector('.send-answer')?.textContent?.trim(), t().panel.act.resend)
       click('.send-answer')
       await until(() => sent('item.answer').length === 2)
       finish({ sent: true })
@@ -1013,7 +1016,7 @@ test('an error can be retried from the row with Enter, survives a version bump, 
     boardOf([of]),
     {
       'item.show': () => detailOf(of, { version: 1 }),
-      'item.answer': () => ({ sent: false, error: 'try again', outcome: 'unknown' })
+      'item.answer': () => ({ sent: false, error: 'try again' })
     },
     async ({ root, click, window, press, post, sent, settle }) => {
       click('button.item')
@@ -1034,7 +1037,7 @@ test('an error can be retried from the row with Enter, survives a version bump, 
       await new Promise((resolve) => setTimeout(resolve, 4050))
       assert.equal(sent('item.answer').length, 2)
       assert.equal(sent('item.answer')[1]!.expectedVersion, 1)
-      assert.equal(root.querySelector('.announce')?.textContent, t().webhook.uncertain)
+      assert.equal(root.querySelector('.announce')?.textContent, 'try again')
       click('.quickbar .send')
       await until(() => !!root.querySelector('.undo'))
       post(boardOf([{ ...of, questionId: 'next' }]))

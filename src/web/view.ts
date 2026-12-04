@@ -17,6 +17,14 @@ export type Choices = {
   bot: string | null
   open: GroupKey[]
   uncapped: GroupKey[]
+  /** A KPI tile pressed: only that status shows, unfolded. */
+  status?: ItemStatus | null
+  /** The search as typed: matching rows only, every group they fall in unfolded. */
+  query?: string
+  /** Rows untouched this many days fold under "Older" in their group; 0 or missing never folds them. */
+  olderDays?: number
+  /** Groups whose older rows the person unfolded. */
+  olderOpen?: GroupKey[]
 }
 
 export type BotChip = {
@@ -53,6 +61,9 @@ export type GroupView = {
   hidden: number
   /** Unfolded past its cap, so "Show less" can fold it back. */
   canCollapse: boolean
+  /** Rows untouched past the setting's days, folded under their own line. */
+  older: BotItem[]
+  olderOpen: boolean
 }
 
 export type View = {
@@ -63,7 +74,11 @@ export type View = {
   /** What each host is called, or null while only this computer is read and no badge is needed. */
   hostNames: Record<string, string> | null
   groups: GroupView[]
-  empty: 'none' | 'filtered' | null
+  empty: 'none' | 'filtered' | 'search' | null
+  /** The search needle in use, or '' without one. */
+  needle: string
+  /** Open rows the search matched, or null without a search. */
+  matches: number | null
 }
 
 /** Each host as the panel calls it: hosts of one name are told apart by as much of their ids' end as it takes. */
@@ -170,7 +185,14 @@ export function buildView(board: Board, chosen: Choices, now = Date.now()): View
   // a stored choice whose bot left the board falls back to all, instead of hiding everything
   const picked = bots.find((chip) => chip.key === chosen.bot)
   const bot = picked?.key ?? null
-  const filtered = picked ? board.items.filter((i) => botKey(i) === picked.key) : board.items
+  const needle = searchNeedle(chosen.query ?? '')
+  const status = chosen.status ?? null
+  const filtered = board.items.filter(
+    (i) =>
+      (!picked || botKey(i) === picked.key) &&
+      (!status || i.status === status) &&
+      (!needle || searchText(i, names?.[i.hostId] ?? i.hostName).includes(needle))
+  )
   const shown = filtered.filter((item) => !isSnoozed(item, now))
   const snoozed = filtered
     .filter((item) => isSnoozed(item, now))
@@ -181,18 +203,24 @@ export function buildView(board: Board, chosen: Choices, now = Date.now()): View
     ...groupItems(shown),
     ...(snoozed.length ? [{ status: 'snoozed' as const, label: t().snoozedGroup, items: snoozed }] : [])
   ]
+  // a search or a pressed tile shows everything it found, whatever the person folded
+  const showAll = !!needle || !!status
   const groups = sections.map((group) => {
-    const uncapped = chosen.uncapped.includes(group.status)
+    const uncapped = showAll || chosen.uncapped.includes(group.status)
     const cap = group.status === 'needs_you' ? NEEDS_YOU_CAP : ROW_CAP
-    const rows = uncapped ? group.items : group.items.slice(0, cap)
+    const older = showAll ? [] : group.items.filter((row) => isOlder(row, chosen.olderDays ?? 0, now))
+    const recent = older.length ? group.items.filter((row) => !older.includes(row)) : group.items
+    const rows = uncapped ? recent : recent.slice(0, cap)
     return {
       status: group.status,
       label: group.label,
       count: group.items.length,
-      open: chosen.open.includes(group.status),
+      open: showAll || chosen.open.includes(group.status),
       rows,
-      hidden: group.items.length - rows.length,
-      canCollapse: uncapped && group.items.length > cap
+      hidden: recent.length - rows.length,
+      canCollapse: !showAll && uncapped && recent.length > cap,
+      older,
+      olderOpen: (chosen.olderOpen ?? []).includes(group.status)
     }
   })
   const strings = t()
@@ -213,7 +241,9 @@ export function buildView(board: Board, chosen: Choices, now = Date.now()): View
     bot,
     hostNames: names,
     groups,
-    empty: groups.length ? null : board.items.length ? 'filtered' : 'none'
+    empty: groups.length ? null : needle ? 'search' : board.items.length ? 'filtered' : 'none',
+    needle,
+    matches: needle ? filtered.length : null
   }
 }
 
@@ -223,16 +253,22 @@ export function isDetailFresh(detail: Pick<ItemDetail, 'questionEventId'>, item:
 }
 
 /** Drops cached details whose questionEventId no longer matches the latest board items. */
-export function pruneStaleDetails<T extends { status: string; detail?: Pick<ItemDetail, 'questionEventId'> }>(
-  details: Record<string, T>,
-  items: readonly Pick<BotItem, 'key' | 'questionId'>[]
-): Record<string, T> {
+export function pruneStaleDetails<
+  T extends { status: string; detail?: Pick<ItemDetail, 'questionEventId' | 'version'> }
+>(details: Record<string, T>, items: readonly Pick<BotItem, 'key' | 'questionId' | 'version'>[]): Record<string, T> {
   const byKey = new Map(items.map((item) => [item.key, item]))
   let changed = false
   const next: Record<string, T> = {}
   for (const [key, entry] of Object.entries(details)) {
     const item = byKey.get(key)
-    if (!item || (entry.status === 'ready' && entry.detail && !isDetailFresh(entry.detail, item))) {
+    if (
+      !item ||
+      ((entry.status === 'ready' || entry.status === 'preview') &&
+        entry.detail &&
+        !isDetailFresh(entry.detail, item)) ||
+      // a preview stands for one version of the row only
+      (entry.status === 'preview' && entry.detail?.version !== item.version)
+    ) {
       changed = true
       continue
     }
@@ -351,4 +387,216 @@ export function seedSeen(board: Board, seen: Record<string, string>) {
     }
   }
   return changed ? next : seen
+}
+
+/**
+ * The detail a row's own preview gives at once, or null when the row cannot vouch for it: same host,
+ * item, version and question as the row, read from a host and bot that answered. Display only: it
+ * never enables sending, and `item.show` always follows it.
+ */
+export function previewDetail(
+  board: Pick<Board, 'hosts' | 'selectedHosts' | 'failures'>,
+  item: BotItem
+): ItemDetail | null {
+  const preview = item.preview
+  if (
+    !preview ||
+    item.version === undefined ||
+    preview.version !== item.version ||
+    preview.questionEventId !== (item.questionId ?? '') ||
+    !board.selectedHosts.includes(item.hostId) ||
+    board.hosts.find((host) => host.id === item.hostId)?.reachable !== true ||
+    board.failures.some((f) => f.hostId === item.hostId && (f.wholeHost || f.bot === item.bot))
+  )
+    return null
+  return {
+    hostId: item.hostId,
+    hostName: item.hostName,
+    key: item.key,
+    version: preview.version,
+    questionEventId: preview.questionEventId,
+    decisions: preview.decisions,
+    moreDecisions: preview.moreDecisions,
+    explanation: preview.explanation,
+    description: preview.description,
+    history: []
+  }
+}
+
+/** A search needle as typed: trimmed, lower case, and inner spaces folded, or '' for none. */
+export const searchNeedle = (query: string) => query.trim().replace(/\s+/g, ' ').toLocaleLowerCase()
+
+/** What a search reads of an open item: its title, number, question, waits-on note, description, bot and host. */
+export function searchText(item: BotItem, hostName = item.hostName): string {
+  return [
+    item.number,
+    item.title,
+    item.question,
+    item.waitsOn,
+    item.preview?.description,
+    ...(item.decisions ?? []).flatMap((d) => [d.question, ...d.replies.map((r) => r.label)]),
+    item.bot,
+    hostName
+  ]
+    .filter((part) => part !== null && part !== undefined && part !== '')
+    .join('\n')
+    .toLocaleLowerCase()
+}
+
+/** The text cut around each match of the needle, for `<mark>`: an empty needle marks nothing. */
+export function highlight(text: string, needle: string): { text: string; hit: boolean }[] {
+  if (!needle) return [{ text, hit: false }]
+  const parts: { text: string; hit: boolean }[] = []
+  const lower = text.toLocaleLowerCase()
+  let at = 0
+  // lower casing can change a string's length (İ): then the text is shown whole, unmarked
+  if (lower.length !== text.length) return [{ text, hit: lower.includes(needle) }]
+  for (let found = lower.indexOf(needle); found >= 0; found = lower.indexOf(needle, found + needle.length)) {
+    if (found > at) parts.push({ text: text.slice(at, found), hit: false })
+    parts.push({ text: text.slice(found, found + needle.length), hit: true })
+    at = found + needle.length
+  }
+  if (at < text.length) parts.push({ text: text.slice(at), hit: false })
+  return parts.length ? parts : [{ text, hit: false }]
+}
+
+/** One line of a compressed timeline: an event as it is, or a run folded into one summary line. */
+export type TimelineEntry =
+  | { kind: 'event'; event: ItemDetail['history'][number] }
+  | { kind: 'run'; reason: 'status' | 'source'; who: 'owner' | 'bot'; events: ItemDetail['history'] }
+
+/**
+ * The history with runs folded: two or more status moves in a row, or three or more events in a
+ * row from the same side (the bot or you). The newest stays first; a run keeps its events to unfold.
+ */
+export function compressTimeline(history: ItemDetail['history']): TimelineEntry[] {
+  const entries: TimelineEntry[] = []
+  for (let at = 0; at < history.length;) {
+    const first = history[at]!
+    let statusEnd = at
+    while (statusEnd < history.length && history[statusEnd]!.kind === 'status') statusEnd++
+    if (statusEnd - at >= 2) {
+      entries.push({ kind: 'run', reason: 'status', who: first.who, events: history.slice(at, statusEnd) })
+      at = statusEnd
+      continue
+    }
+    let sourceEnd = at
+    while (
+      sourceEnd < history.length &&
+      history[sourceEnd]!.who === first.who &&
+      // a status run starting inside folds on its own
+      !(history[sourceEnd]!.kind === 'status' && history[sourceEnd + 1]?.kind === 'status' && sourceEnd > at)
+    )
+      sourceEnd++
+    if (sourceEnd - at >= 3) {
+      entries.push({ kind: 'run', reason: 'source', who: first.who, events: history.slice(at, sourceEnd) })
+      at = sourceEnd
+      continue
+    }
+    entries.push({ kind: 'event', event: first })
+    at++
+  }
+  return entries
+}
+
+/** How the panel folds by default; the person's own unfolding stays as it is across refreshes. */
+export type FoldSettings = {
+  /** The closed items section starts folded. */
+  closed: boolean
+  /** Rows untouched for this many days fold under "Older" in their group; 0 never folds them. */
+  olderDays: number
+  /** Which status groups start open. */
+  groups: 'default' | 'needsYou' | 'all' | 'none'
+}
+export const DEFAULT_FOLDS: FoldSettings = { closed: true, olderDays: 0, groups: 'default' }
+
+/** The settings as stored, each one checked: an unknown or missing value keeps its default. */
+export function readFoldSettings(values: { closed?: unknown; olderDays?: unknown; groups?: unknown }): FoldSettings {
+  const groups = ['default', 'needsYou', 'all', 'none'].includes(values.groups as string)
+    ? (values.groups as FoldSettings['groups'])
+    : DEFAULT_FOLDS.groups
+  const days = typeof values.olderDays === 'number' && Number.isFinite(values.olderDays) ? values.olderDays : 0
+  return {
+    closed: typeof values.closed === 'boolean' ? values.closed : DEFAULT_FOLDS.closed,
+    olderDays: Math.max(0, Math.min(365, Math.round(days))),
+    groups
+  }
+}
+
+/** The status groups open before the person unfolds or folds any. */
+export function openGroups(settings: FoldSettings): GroupKey[] {
+  switch (settings.groups) {
+    case 'needsYou':
+      return ['needs_you']
+    case 'all':
+      return ['needs_you', 'in_progress', 'waiting', 'planned', 'snoozed']
+    case 'none':
+      return []
+    default:
+      return DEFAULT_OPEN
+  }
+}
+
+/** Whether a row counts as older under the settings: untouched for `olderDays` full days. */
+export function isOlder(item: Pick<BotItem, 'lastActivityAt' | 'createdAt'>, olderDays: number, now: number) {
+  return olderDays > 0 && now - (item.lastActivityAt ?? item.createdAt) >= olderDays * 86_400_000
+}
+
+/** One tile at the top of the board: a count of one status, pressed to show only that status. */
+export type KpiTile = { key: ItemStatus | 'closedToday'; label: string; count: number | null; partial: boolean }
+
+/**
+ * The counts on top of the board: the open statuses from the worker's counts (else counted from the
+ * rows), and the items closed today among those already read, or null while none were read.
+ */
+export function kpiTiles(
+  board: Pick<Board, 'counts' | 'items' | 'truncated'>,
+  closed: { items: { lastActivityAt?: number }[]; complete: boolean } | null,
+  now: number
+): KpiTile[] {
+  const counted = (status: ItemStatus) => board.items.filter((row) => row.status === status).length
+  const counts = board.counts
+  const startOfToday = new Date(new Date(now).toDateString()).getTime()
+  const strings = t()
+  const open = (key: ItemStatus, value: number | undefined): KpiTile => ({
+    key,
+    label: strings.status[key],
+    count: value ?? counted(key),
+    partial: !!board.truncated
+  })
+  return [
+    open('needs_you', counts?.needsYou),
+    open('in_progress', counts?.inProgress),
+    open('waiting', counts?.waiting),
+    open('planned', counts?.planned),
+    {
+      key: 'closedToday',
+      label: strings.panel.closedToday,
+      count: closed ? closed.items.filter((row) => (row.lastActivityAt ?? 0) >= startOfToday).length : null,
+      partial: !!closed && !closed.complete
+    }
+  ]
+}
+
+/** The workers a row shows live: running ones first, then by id, so a refresh never reorders the chips. */
+export function workerChips(item: Pick<BotItem, 'workers'>): { id: string; label: string; running: boolean }[] {
+  return (item.workers ?? [])
+    .map((worker) => ({
+      id: worker.id,
+      label: worker.title ?? worker.id,
+      running: ['working', 'running'].includes(worker.state ?? '')
+    }))
+    .sort((a, b) => Number(b.running) - Number(a.running) || a.id.localeCompare(b.id))
+}
+
+/** What the row says of an action the worker still watches: sent, being confirmed, or past its time. */
+export function pendingOf(
+  board: Pick<Board, 'pendingActions'>,
+  item: Pick<BotItem, 'hostId' | 'bot' | 'number'>
+): NonNullable<Board['pendingActions']>[number] | null {
+  return (
+    board.pendingActions?.find(
+      (action) => action.hostId === item.hostId && action.bot === item.bot && action.itemNumber === item.number
+    ) ?? null
+  )
 }
