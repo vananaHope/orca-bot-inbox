@@ -31,6 +31,7 @@ function fixture() {
     beforeRemote: async () => {},
     localOffline: false,
     localNumbers: [14],
+    version: 1,
     remoteNumbers: [14],
     rows: [home] as unknown[],
     truncated: false,
@@ -64,6 +65,7 @@ function fixture() {
         items: (argsFor(args, 'cursor') ? [] : numbers).map((number) => ({
           number,
           status: 'needs_you',
+          version: state.version,
           createdAt: 1,
           title: 'Decide',
           question: { eventId: 'q' }
@@ -72,7 +74,9 @@ function fixture() {
       })
     }
     if (command === 'bot item' && args[2] === 'show')
-      return envelope({ item: { status: 'needs_you', owner: { name: 'CEO' }, question: { eventId: 'q' } } })
+      return envelope({
+        item: { version: state.version, status: 'needs_you', owner: { name: 'CEO' }, question: { eventId: 'q' } }
+      })
     if (command === 'worktree ps') {
       assert.equal(args[args.indexOf('--since') + 1], '30d')
       return envelope({
@@ -1134,3 +1138,125 @@ test('storage-only publication evaluates Orca snooze expiry at the current time 
     Date.now = now
   }
 })
+
+for (const scenario of [
+  'fresh',
+  'stale',
+  'board version',
+  'panel version',
+  'refresh',
+  'selection',
+  'question'
+] as const)
+  test('local answer preflight: ' + scenario, async () => {
+    const f = fixture()
+    const { worker, poll } = await harness(f)
+    await worker.request('board.load')
+    const original = Date.now
+    let now = original()
+    Date.now = () => now
+    try {
+      await worker.request('item.show', { number: 14 })
+      now += scenario === 'stale' ? 15001 : 15000
+      if (scenario === 'board version') {
+        f.state.version++
+        await poll()
+      }
+      if (scenario === 'refresh') await worker.request('board.load', { refresh: true })
+      if (scenario === 'selection') await worker.request('hosts.select', { hostIds: ['local', remote] })
+      const result = await worker.request('item.answer', {
+        ...answer,
+        expectedVersion: scenario === 'panel version' ? 0 : 1,
+        expectedQuestionEventId: scenario === 'question' ? 'old' : 'q'
+      })
+      assert.equal(result.sent, scenario !== 'question')
+      const shows = () => f.state.calls.filter((args) => args[2] === 'show').length
+      assert.equal(shows(), scenario === 'fresh' ? 1 : 2)
+      const before = shows()
+      await worker.request('item.answer', { ...answer, expectedVersion: 1 })
+      assert.equal(shows(), before + 1)
+    } finally {
+      Date.now = original
+    }
+  })
+
+test('a failed handoff consumes the cached preflight before a retry', async () => {
+  const f = fixture()
+  const run = f.runner
+  let fail = true
+  f.runner = async (args, ...rest) => {
+    if (fail && args[0] === 'orchestration') throw new Error('send failed')
+    return run(args, ...rest)
+  }
+  const { worker } = await harness(f)
+  await worker.request('board.load')
+  await worker.request('item.show', { number: 14 })
+  const attempt = () => worker.request('item.answer', { ...answer, expectedVersion: 1 })
+  assert.equal((await attempt()).sent, false)
+  fail = false
+  assert.equal((await attempt()).sent, true)
+  assert.equal(f.state.calls.filter((args) => args[2] === 'show').length, 2)
+})
+
+for (const collision of ['refresh', 'answer'] as const)
+  test('a late item.show cannot restore a preflight invalidated by ' + collision, async () => {
+    const f = fixture(),
+      run = f.runner,
+      started = gate(),
+      release = gate()
+    let shows = 0
+    f.runner = async (args, ...rest) => {
+      if (args[2] === 'show' && ++shows === 1) {
+        started.release()
+        await release.promise
+      }
+      return run(args, ...rest)
+    }
+    const { worker } = await harness(f)
+    await worker.request('board.load')
+    const showing = worker.request('item.show', { number: 14 })
+    await started.promise
+    const send = () => worker.request('item.answer', { ...answer, expectedVersion: 1 })
+    try {
+      if (collision === 'answer') assert.equal((await send()).sent, true)
+      else await worker.request('board.load', { refresh: true })
+    } finally {
+      release.release()
+    }
+    await showing
+    const before = shows
+    assert.equal((await send()).sent, collision === 'refresh')
+    assert.equal(shows, before + 1)
+  })
+
+for (const failedBot of ['CEO', 'Other'])
+  test('a partial poll only invalidates snapshots of the affected bot: ' + failedBot, async () => {
+    const f = fixture(),
+      run = f.runner
+    let partial = false
+    f.runner = async (args, ...rest) => {
+      if (args[0] === 'bot' && args[1] === 'list') return envelope({ bots: [{ name: 'CEO' }, { name: 'Other' }] })
+      if (args[2] === 'list') {
+        const bot = argsFor(args, 'bot')
+        if (bot === 'Other' && partial && failedBot === bot) throw new Error('unavailable')
+        if (bot === 'Other') return envelope({ items: [] })
+        if (partial && failedBot === bot) {
+          const raw = JSON.parse(await run(args, ...rest))
+          raw.result.nextCursor = 'more'
+          return JSON.stringify(raw)
+        }
+      }
+      return run(args, ...rest)
+    }
+    const { worker, poll } = await harness(f)
+    await worker.request('board.load')
+    await worker.request('item.show', { number: 14 })
+    partial = true
+    const board = await poll()
+    assert.equal(board.failures[0]?.bot, failedBot)
+    assert.equal(board.items[0]?.number, 14)
+    partial = false
+    await poll()
+    assert.equal((await worker.request('item.answer', { ...answer, expectedVersion: 1 })).sent, true)
+    assert.equal(f.state.calls.filter((args) => args[2] === 'show').length, failedBot === 'CEO' ? 2 : 1)
+  })

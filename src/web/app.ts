@@ -406,27 +406,61 @@ function waitLine(item: BotItem): string {
 
 const dayLabel = (at: number) => t().dayLabel(at)
 
+async function copyAnswer(text: string): Promise<boolean> {
+  try {
+    await window.navigator.clipboard.writeText(text)
+    return true
+  } catch {
+    const field = document.createElement('textarea')
+    const active = document.activeElement as HTMLElement | null
+    try {
+      field.value = text
+      field.style.cssText = 'position:fixed;left:-9999px'
+      document.body.appendChild(field)
+      field.select()
+      return document.execCommand('copy')
+    } catch {
+      return false
+    } finally {
+      field.remove()
+      active?.focus()
+    }
+  }
+}
+
+type Draft = { picked: Record<number, string>; typed: Record<number, string> }
+const emptyDraft: Draft = { picked: {}, typed: {} }
+const replyKey = (item: BotItem) => JSON.stringify([item.hostId, item.bot, item.number, item.questionId])
+
 function Detail({
   item,
   hostName,
   state,
   opening,
   onOpenChat,
+  draft,
+  onDraft,
+  onDelivery,
   onRefreshDetail,
   openNote,
   snoozedHere,
   onSnooze,
+  quick,
   folds = []
 }: {
   item: BotItem
   hostName: string | null
   state: DetailState | undefined
   opening: boolean
-  onOpenChat: () => void
+  onOpenChat: (copy?: string) => void
+  draft: Draft
+  onDraft: (draft: Draft) => void
+  onDelivery: (next: QuickState) => void
   onRefreshDetail: () => void
   openNote: { text: string; error: boolean } | null
   snoozedHere: boolean
   onSnooze: (until: number | null) => void
+  quick?: QuickState
   folds?: FocusRequest['open']
 }) {
   const later = html`<${Snooze} item=${item} local=${snoozedHere} onSnooze=${onSnooze} />`
@@ -443,20 +477,10 @@ function Detail({
   const [historyOpen, setHistoryOpen] = useState(folds.includes('history'))
   const [historyAll, setHistoryAll] = useState(false)
   // per question: the reply picked in its list, or what the person typed instead
-  const [picked, setPicked] = useState<Record<number, string>>({})
-  const [typed, setTyped] = useState<Record<number, string>>({})
-  const [sending, setSending] = useState<'idle' | 'sending' | 'sent'>('idle')
-  const [sendNote, setSendNote] = useState<string | null>(null)
-  const seenQuestion = useRef(item.questionId)
-  useEffect(() => {
-    if (seenQuestion.current === item.questionId) return
-    seenQuestion.current = item.questionId
-    setPicked({})
-    setTyped({})
-    setSending('idle')
-    setSendNote(null)
-    onRefreshDetail()
-  }, [item.questionId])
+  const { picked, typed } = draft
+  const sending = quick
+  const busy = useRef(false)
+  const sendNote = typeof sending === 'object' ? sending.error : null
   const now = Date.now()
   const decisions = state?.status === 'ready' ? state.detail.decisions : []
   const detailFresh = state?.status === 'ready' && isDetailFresh(state.detail, item)
@@ -465,23 +489,13 @@ function Detail({
   const deliveredPending = item.status === 'needs_you' && item.answeredAt !== null
   const remote = item.hostId !== 'local'
   const canAnswer =
-    !remote &&
-    item.status === 'needs_you' &&
-    detailFresh &&
-    decisions.length > 0 &&
-    sending !== 'sent' &&
-    !deliveredPending
+    decisions.length > 0 && item.status === 'needs_you' && detailFresh && sending !== 'sent' && !deliveredPending
   const ready = canAnswer && decisions.every((_, index) => replyOf(index))
   async function send(): Promise<void> {
-    if (state?.status !== 'ready') return
-    if (!isDetailFresh(state.detail, item)) {
-      setSending('idle')
-      setSendNote(t().questionChanged)
-      onRefreshDetail()
+    if (remote || !ready || busy.current || sending === 'sending' || sending === 'pending' || state?.status !== 'ready')
       return
-    }
-    setSending('sending')
-    setSendNote(null)
+    busy.current = true
+    onDelivery('sending')
     try {
       const answer = await orca.plugin.request('item.answer', {
         number: item.number,
@@ -490,36 +504,48 @@ function Detail({
           question: plainText(decision.question),
           reply: replyOf(index)
         })),
+        expectedVersion: state.detail.version,
         expectedQuestionEventId: state.detail.questionEventId
       })
       if (answer.stale) {
-        setSending('idle')
-        setSendNote(answer.error ?? answer.reason ?? t().questionChanged)
+        onDelivery({ error: answer.error ?? answer.reason ?? t().questionChanged })
         onRefreshDetail()
         return
       }
-      setSending(answer.sent ? 'sent' : 'idle')
-      setSendNote(answer.sent ? null : (answer.error ?? answer.reason ?? strings.notSent))
+      if (answer.sent) onDelivery('sent')
+      else onDelivery({ error: answer.error ?? answer.reason ?? strings.notSent })
     } catch (failure) {
-      setSending('idle')
-      setSendNote(failure instanceof Error ? failure.message : String(failure))
+      onDelivery({ error: failure instanceof Error ? failure.message : String(failure) })
+    } finally {
+      busy.current = false
     }
   }
   const single = decisions.length === 1 && replyOf(0) && !typed[0]?.trim() ? replyOf(0) : null
   // a message in the chat, never the owner's approval in Orca: it says so right under the button
-  const submit = canAnswer
-    ? html`<div class="submit">
-        <button class="send-answer" disabled=${!ready || sending === 'sending'} onClick=${() => void send()}>
-          <span class="truncate">${sending === 'sending' ? strings.sending : strings.send(single)}</span>
-        </button>
-        <p class="note muted delivery-only">${strings.deliveryOnly}</p>
-      </div>`
-    : null
+  const submit =
+    canAnswer && !remote
+      ? html`<div class="submit">
+          <button
+            class="send-answer"
+            disabled=${!ready || sending === 'sending' || sending === 'pending'}
+            onClick=${() => void send()}
+          >
+            <span class="truncate">${sending === 'sending' ? strings.sending : strings.send(single)}</span>
+          </button>
+          <p class="note muted delivery-only">${strings.deliveryOnly}</p>
+        </div>`
+      : null
+  const copy = decisions
+    .flatMap((decision, index) => {
+      const reply = replyOf(index)
+      return reply ? [decisions.length === 1 ? reply : plainText(decision.question) + '\n' + reply] : []
+    })
+    .join('\n\n')
   const chat =
     item.chatId || item.bot
       ? html`<button
           class="open-chat"
-          onClick=${onOpenChat}
+          onClick=${() => onOpenChat()}
           aria-busy=${opening}
           aria-label=${strings.openChatOf(hostName ? strings.onHost(item.bot, hostName) : item.bot)}
         >
@@ -591,10 +617,13 @@ function Detail({
                                   canAnswer
                                     ? html`<button
                                         class=${`reply${chosen ? ' chosen' : ''}`}
+                                        disabled=${sending === 'sending'}
                                         aria-pressed=${chosen}
                                         onClick=${() => {
-                                          setPicked((all) => ({ ...all, [index]: label }))
-                                          setTyped((all) => ({ ...all, [index]: '' }))
+                                          onDraft({
+                                            picked: { ...picked, [index]: label },
+                                            typed: { ...typed, [index]: '' }
+                                          })
                                         }}
                                       >
                                         ${inner}
@@ -611,6 +640,7 @@ function Detail({
                     canAnswer
                       ? html`<input
                           class="own"
+                          disabled=${sending === 'sending'}
                           type="text"
                           maxlength="1000"
                           aria-label=${decision.replies.length ? strings.ownAnswer : strings.yourAnswer}
@@ -618,10 +648,10 @@ function Detail({
                           value=${typed[index] ?? ''}
                           onInput=${(event: Event) => {
                             const value = (event.target as HTMLInputElement).value
-                            setTyped((all) => ({ ...all, [index]: value }))
+                            onDraft({ picked, typed: { ...typed, [index]: value } })
                           }}
                           onKeyDown=${(event: KeyboardEvent) => {
-                            if (event.key === 'Enter' && ready) void send()
+                            if (event.key === 'Enter' && !remote && ready) void send()
                           }}
                         />`
                       : remote || decision.replies.length
@@ -635,6 +665,7 @@ function Detail({
             : null
       }
       ${detail.moreDecisions ? html`<p class="muted small">${strings.moreQuestions(detail.moreDecisions)}</p>` : null}
+      ${canAnswer && copy ? html`<button class="copy-chat" disabled=${opening || sending === 'sending'} onClick=${() => onOpenChat(copy)}>${strings.copyChat}</button>` : null}
       ${submit}${sentNote}
     </section>
     ${
@@ -712,6 +743,9 @@ function Row({
   selected,
   onToggle,
   onOpenChat,
+  draft,
+  onDraft,
+  onDelivery,
   onRefreshDetail,
   onSnooze,
   onQuick,
@@ -732,7 +766,10 @@ function Row({
   quick: QuickState | undefined
   selected: boolean
   onToggle: () => void
-  onOpenChat: () => void
+  onOpenChat: (copy?: string) => void
+  draft: Draft
+  onDraft: (draft: Draft) => void
+  onDelivery: (next: QuickState) => void
   onRefreshDetail: () => void
   onSnooze: (until: number | null) => void
   onQuick: () => void
@@ -774,11 +811,15 @@ function Row({
           >${item.title}</span
         >
         ${
-          expanded
-            ? null
-            : hostName
-              ? html`<span class="meta"><${HostBadge} name=${hostName} remote=${remote} />${line}</span>`
-              : line
+          quick === 'sent'
+            ? html`<span class="ask delivery-state" role="status">${strings.waitLine.answered}</span>`
+            : quick === 'sending'
+              ? html`<span class="ask delivery-state" role="status">${strings.sending}</span>`
+              : expanded
+                ? null
+                : hostName
+                  ? html`<span class="meta"><${HostBadge} name=${hostName} remote=${remote} />${line}</span>`
+                  : line
         }
       </span>
       <span class="side">
@@ -819,7 +860,7 @@ function Row({
               item.chatId || item.bot
                 ? html`<button
                     class="icon-button small chat"
-                    onClick=${onOpenChat}
+                    onClick=${() => onOpenChat()}
                     aria-busy=${opening}
                     title=${`${chatLabel} (C)`}
                     aria-label=${chatLabel}
@@ -855,23 +896,16 @@ function Row({
                           ><${Icon} name="check" size=${14}
                         /></span>`
                       : html`${
-                            quick
-                              ? html`<span
-                                  class="quick-note error"
-                                  role="alert"
-                                  title=${(quick as { error: string }).error}
-                                  >!</span
-                                >`
-                              : quickReply
-                                ? html`<button
-                                    class="icon-button small send"
-                                    onClick=${onQuick}
-                                    data-tip=${strings.replyTip(quickReply.label, item.bot)}
-                                    aria-label=${strings.replyLabel(quickReply.label, item.bot)}
-                                  >
-                                    <${Icon} name="check" size=${14} />
-                                  </button>`
-                                : null
+                            quickReply
+                              ? html`<button
+                                  class="icon-button small send"
+                                  onClick=${onQuick}
+                                  data-tip=${strings.replyTip(quickReply.label, item.bot)}
+                                  aria-label=${strings.replyLabel(quickReply.label, item.bot)}
+                                >
+                                  <${Icon} name="check" size=${14} />
+                                </button>`
+                              : null
                           }
                           <button
                             class="icon-button small"
@@ -884,6 +918,7 @@ function Row({
             }
           </div>`
     }
+    ${!expanded && typeof quick === 'object' ? html`<p class="row-note note error" role="alert">${quick.error}</p>` : null}
     ${
       // a chat opened from the folded row has no detail to say why it failed
       !expanded && openNote
@@ -898,7 +933,11 @@ function Row({
     ${
       expanded
         ? html`<${Detail}
-            key=${folds?.seq ?? 0}
+            key=${JSON.stringify([folds?.seq, replyKey(item)])}
+            quick=${quick}
+            draft=${draft}
+            onDraft=${onDraft}
+            onDelivery=${onDelivery}
             item=${item}
             hostName=${hostName}
             opening=${opening}
@@ -918,6 +957,10 @@ function Row({
 /** A one-gesture answer from the row: under way, gone, or refused with why. */
 type QuickState = 'pending' | 'sending' | 'sent' | { error: string }
 
+type Delivery = Exclude<QuickState, 'sent'> | { sentVersion: BotItem['version'] }
+const displayDelivery = (delivery: Delivery | undefined): QuickState | undefined =>
+  delivery && typeof delivery === 'object' && 'sentVersion' in delivery ? 'sent' : delivery
+
 type RowActions = {
   opening: (item: BotItem) => boolean
   hostName: (item: BotItem) => string | null
@@ -931,7 +974,10 @@ type RowActions = {
   openNote: { key: string; text: string; error: boolean } | null
   foldsOpen: { key: string; open: FocusRequest['open']; seq: number } | null
   onToggle: (item: BotItem) => void
-  onOpenChat: (item: BotItem) => void
+  onOpenChat: (item: BotItem, copy?: string) => void
+  draft: (item: BotItem) => Draft
+  onDraft: (item: BotItem, draft: Draft) => void
+  onDelivery: (item: BotItem, next: QuickState) => void
   onRefreshDetail: (item: BotItem) => void
   onSnooze: (item: BotItem, until: number | null) => void
 }
@@ -974,7 +1020,7 @@ function Group({
                     expanded=${actions.expanded === item.key}
                     detail=${actions.details[item.key]}
                     openNote=${
-                      actions.openNote?.key === item.key
+                      actions.openNote?.key === replyKey(item)
                         ? { text: actions.openNote.text, error: actions.openNote.error }
                         : null
                     }
@@ -984,7 +1030,10 @@ function Group({
                     quick=${actions.quick(item)}
                     selected=${actions.selected === item.key}
                     onToggle=${() => actions.onToggle(item)}
-                    onOpenChat=${() => actions.onOpenChat(item)}
+                    draft=${actions.draft(item)}
+                    onDraft=${(draft: Draft) => actions.onDraft(item, draft)}
+                    onDelivery=${(next: QuickState) => actions.onDelivery(item, next)}
+                    onOpenChat=${(copy?: string) => actions.onOpenChat(item, copy)}
                     onRefreshDetail=${() => actions.onRefreshDetail(item)}
                     onSnooze=${(until: number | null) => actions.onSnooze(item, until)}
                     onQuick=${() => actions.onQuick(item)}
@@ -1076,24 +1125,46 @@ export function App() {
   }, [board, seen])
 
   // a reply from the row leaves after a few seconds, so a slip of the finger can still be taken back
-  const [quick, setQuick] = useState<Record<string, QuickState>>({})
-  const quickKey = (item: BotItem) => `${item.key}:${item.questionId ?? ''}`
-  const timers = useRef<Record<string, ReturnType<typeof setTimeout>>>({})
+  const [quick, setQuick] = useState<Record<string, Delivery>>({})
+  const [drafts, setDrafts] = useState<Record<string, { item: BotItem; draft: Draft }>>({})
+  const timers = useRef<Record<string, { item: BotItem; timer: ReturnType<typeof setTimeout> }>>({})
   const [announce, setAnnounce] = useState<string | null>(null)
   function say(text: string): void {
     setAnnounce(text)
     setTimeout(() => setAnnounce((current) => (current === text ? null : current)), 6_000)
   }
+  function recordDelivery(item: BotItem, state: QuickState) {
+    const key = replyKey(item)
+    const current = latest.current.board?.items.find((row) => replyKey(row) === key && row.status === 'needs_you')
+    if (state === 'sent')
+      setDrafts((all) => {
+        if (!(key in all)) return all
+        const next = { ...all }
+        delete next[key]
+        return next
+      })
+    if (!current) return
+    setQuick((all) => ({ ...all, [key]: state === 'sent' ? { sentVersion: current.version } : state }))
+  }
   function quickAnswer(item: BotItem): void {
-    const key = quickKey(item)
-    if (item.hostId !== 'local' || !item.quickReply || item.answeredAt !== null || quick[key]) return
+    const key = replyKey(item)
+    const delivery = displayDelivery(quick[key])
+    if (
+      item.hostId !== 'local' ||
+      item.status !== 'needs_you' ||
+      !item.quickReply ||
+      item.answeredAt !== null ||
+      timers.current[key] ||
+      typeof delivery === 'string'
+    )
+      return
     markSeen(item)
     setQuick((all) => ({ ...all, [key]: 'pending' }))
-    timers.current[key] = setTimeout(() => void deliver(item, key), UNDO_MS)
+    timers.current[key] = { item, timer: setTimeout(() => void deliver(item, key), UNDO_MS) }
   }
   function undoQuick(item: BotItem): void {
-    const key = quickKey(item)
-    clearTimeout(timers.current[key])
+    const key = replyKey(item)
+    clearTimeout(timers.current[key]?.timer)
     delete timers.current[key]
     setQuick((all) => {
       const next = { ...all }
@@ -1110,14 +1181,15 @@ export function App() {
         number: item.number,
         hostId: item.hostId,
         answers: [{ question: item.quickReply!.question, reply: item.quickReply!.label }],
+        expectedVersion: item.version,
         expectedQuestionEventId: item.questionId ?? ''
       })
       if (answer.sent) {
-        setQuick((all) => ({ ...all, [key]: 'sent' }))
+        recordDelivery(item, 'sent')
         say(t().panel.quickSent(item.quickReply!.label, item.bot, item.number))
       } else {
         const message = answer.error ?? answer.reason ?? t().panel.notSent
-        setQuick((all) => ({ ...all, [key]: { error: message } }))
+        recordDelivery(item, { error: message })
         say(message)
         if (answer.stale) {
           setDetails((all) => {
@@ -1129,16 +1201,17 @@ export function App() {
       }
     } catch (failure) {
       const message = failure instanceof Error ? failure.message : String(failure)
-      setQuick((all) => ({ ...all, [key]: { error: message } }))
+      recordDelivery(item, { error: message })
       say(message)
     }
   }
 
-  const detailReads = useRef(new Map<string, { question: string | null }>())
+  const detailReads = useRef(new Map<string, { question: string | null; version?: BotItem['version'] }>())
   async function loadDetail(item: BotItem, background = false): Promise<void> {
     const reads = detailReads.current
-    if (reads.get(item.key)?.question === item.questionId) return
-    const token = { question: item.questionId }
+    const pending = reads.get(item.key)
+    if (pending && pending.question === item.questionId && pending.version === item.version) return
+    const token = { question: item.questionId, version: item.version }
     reads.set(item.key, token)
     setDetails((all) =>
       background && all[item.key]?.status === 'ready' ? all : { ...all, [item.key]: { status: 'loading' } }
@@ -1163,29 +1236,46 @@ export function App() {
     setExpanded(item.key)
     setOpenNote(null)
     const cached = details[item.key]
-    if (cached?.status === 'ready' && isDetailFresh(cached.detail, item)) return
+    if (cached?.status === 'ready' && isDetailFresh(cached.detail, item)) {
+      if (cached.detail.version !== item.version) void loadDetail(item, true)
+      return
+    }
     await loadDetail(item)
   }
 
   // a remote server can take seconds to answer: one request per item, and its button says it is under way
   const [opening, setOpening] = useState<string[]>([])
   const openingNow = useRef(new Set<string>())
-  async function openChat(item: BotItem): Promise<void> {
+  async function openChat(item: BotItem, copy?: string): Promise<void> {
     if ((!item.chatId && !item.bot) || openingNow.current.has(item.key)) return
     openingNow.current.add(item.key)
     setOpening([...openingNow.current])
     // several chats can open at once: one that succeeds says nothing about another row's failure
-    const clearOwnNote = () => setOpenNote((note) => (note?.key === item.key ? null : note))
+    const clearOwnNote = () => setOpenNote((note) => (note?.key === replyKey(item) ? null : note))
     clearOwnNote()
+    const copied = copy === undefined ? undefined : await copyAnswer(copy)
+    const prefix = copied === undefined ? '' : copied ? t().panel.copied : t().panel.copyFailed
     try {
       const answer = await orca.plugin.request('chat.open', { hostId: item.hostId, chatId: item.chatId, bot: item.bot })
-      if (!answer.opened) setOpenNote({ key: item.key, text: answer.reason ?? t().panel.chatNotOpened, error: true })
-      else if (answer.reason) setOpenNote({ key: item.key, text: answer.reason, error: false })
+      if (!answer.opened)
+        setOpenNote({
+          key: replyKey(item),
+          text: [prefix, answer.reason ?? t().panel.chatNotOpened].filter(Boolean).join(' '),
+          error: true
+        })
+      else if (answer.reason || prefix)
+        setOpenNote({
+          key: replyKey(item),
+          text: [prefix, answer.reason ?? (copied ? t().panel.pasteAnswer : t().panel.chatOpened)]
+            .filter(Boolean)
+            .join(' '),
+          error: copied === false
+        })
       else clearOwnNote()
     } catch (failure) {
       setOpenNote({
-        key: item.key,
-        text: failure instanceof Error ? failure.message : String(failure),
+        key: replyKey(item),
+        text: [prefix, failure instanceof Error ? failure.message : String(failure)].filter(Boolean).join(' '),
         error: true
       })
     } finally {
@@ -1233,7 +1323,7 @@ export function App() {
       if (until !== null) setExpanded(null)
     } catch (failure) {
       setOpenNote({
-        key: item.key,
+        key: replyKey(item),
         text: failure instanceof Error ? failure.message : String(failure),
         error: true
       })
@@ -1243,12 +1333,41 @@ export function App() {
   // when the board updates, keep the expanded item's group open and drop stale cached details
   useEffect(() => {
     if (!board) return
+    const active = new Map(board.items.filter((row) => row.status === 'needs_you').map((row) => [replyKey(row), row]))
+    // A missing row is authoritative only if its host and bot were actually read.
+    const unknown = (item: BotItem) => {
+      return (
+        !board.items.some((row) => row.key === item.key) &&
+        (!board.selectedHosts.includes(item.hostId) ||
+          board.hosts.find((host) => host.id === item.hostId)?.reachable !== true ||
+          board.failures.some((f) => f.hostId === item.hostId && (f.wholeHost || f.bot === item.bot)))
+      )
+    }
+    for (const [key, pending] of Object.entries(timers.current)) {
+      if (active.has(key) || unknown(pending.item)) continue
+      clearTimeout(pending.timer)
+      delete timers.current[key]
+      say(t().panel.quickCanceled)
+    }
+    setDrafts((all) =>
+      Object.fromEntries(Object.entries(all).filter(([key, { item }]) => active.has(key) || unknown(item)))
+    )
+    setQuick((all) =>
+      Object.fromEntries(
+        Object.entries(all).filter(([key, state]) => {
+          const row = active.get(key)
+          if (!row) return !!timers.current[key]
+          return !(typeof state === 'object' && 'sentVersion' in state && state.sentVersion !== row.version)
+        })
+      )
+    )
     setDetails((all) => pruneStaleDetails(all, board.items))
     if (expanded === null) return
     const item = board.items.find((candidate) => candidate.key === expanded)
     if (!item) return
     const cached = details[item.key]
     if (cached?.status !== 'ready' || !isDetailFresh(cached.detail, item)) void loadDetail(item)
+    else if (cached.detail.version !== item.version) void loadDetail(item, true)
     if (isSnoozed(item, Date.now())) return
     setOpen((list) => (list.includes(item.status) ? list : [...list, item.status]))
   }, [board])
@@ -1483,11 +1602,15 @@ export function App() {
                   openNote,
                   foldsOpen,
                   fresh: isFresh,
-                  quick: (item: BotItem) => quick[quickKey(item)],
+                  quick: (item: BotItem) => displayDelivery(quick[replyKey(item)]),
                   onQuick: quickAnswer,
                   onUndo: undoQuick,
                   selected,
                   onToggle: toggleItem,
+                  draft: (item: BotItem) => drafts[replyKey(item)]?.draft ?? emptyDraft,
+                  onDraft: (item: BotItem, draft: Draft) =>
+                    setDrafts((all) => ({ ...all, [replyKey(item)]: { item, draft } })),
+                  onDelivery: recordDelivery,
                   onOpenChat: openChat,
                   onRefreshDetail: loadDetail,
                   onSnooze: snooze

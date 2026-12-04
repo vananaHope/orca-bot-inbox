@@ -177,6 +177,7 @@ function quickReplyOf(raw: RawItem['question']): BotItem['quickReply'] {
   return question && label ? { question, label } : null
 }
 type RawItem = {
+  version?: unknown
   number?: unknown
   status?: unknown
   title?: unknown
@@ -254,6 +255,7 @@ export function toBotItem(
   return {
     bot,
     number: raw.number,
+    ...(typeof raw.version === 'number' || typeof raw.version === 'string' ? { version: raw.version } : {}),
     hostId,
     hostName,
     key: itemKey(hostId, raw.number),

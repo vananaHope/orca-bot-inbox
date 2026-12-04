@@ -14,6 +14,7 @@ export type ItemIdentity = { hostId: string; hostName: string; key: string }
 
 /** One open item of one bot, reduced to what the item itself already shows. */
 export type BotItem = ItemIdentity & {
+  version?: string | number
   bot: string
   number: number
   status: ItemStatus
@@ -63,6 +64,7 @@ export type FocusRequest = { hostId?: string; number: number; open?: ('detail' |
 
 export type ItemDetail = ItemIdentity & {
   /** The eventId of the question this detail was loaded for, or empty string when none. */
+  version?: string | number
   questionEventId: string
   /** What the bot asks, at most five, each with the replies it offers (the recommended one marked). */
   decisions: { question: string; replies: { label: string; recommended: boolean }[] }[]
@@ -114,6 +116,7 @@ declare module 'orca' {
         hostId?: string
         number: number
         answers: { question: string; reply: string }[]
+        expectedVersion?: string | number
         expectedQuestionEventId?: string | null
       }
       output: {
