@@ -268,6 +268,31 @@ export function actionPayload(
   }
 }
 export class UnknownDelivery extends WebhookFailure {}
+// Node fetch wraps DNS, TCP connect and TLS handshake errors in a TypeError with a cause.
+function failedBeforeRequest(error: unknown): boolean {
+  const cause = error instanceof Error ? (error.cause ?? error) : error
+  if (cause instanceof AggregateError) return cause.errors.length > 0 && cause.errors.every(failedBeforeRequest)
+  if (!cause || typeof cause !== 'object') return false
+  if ('syscall' in cause && (cause.syscall === 'connect' || cause.syscall === 'getaddrinfo')) return true
+  return (
+    'code' in cause &&
+    [
+      'ENOTFOUND',
+      'EAI_AGAIN',
+      'ECONNREFUSED',
+      'ENETUNREACH',
+      'EHOSTUNREACH',
+      'UND_ERR_CONNECT_TIMEOUT',
+      'ERR_TLS_CERT_ALTNAME_INVALID',
+      'DEPTH_ZERO_SELF_SIGNED_CERT',
+      'SELF_SIGNED_CERT_IN_CHAIN',
+      'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+      'UNABLE_TO_GET_ISSUER_CERT_LOCALLY',
+      'CERT_HAS_EXPIRED',
+      'CERT_NOT_YET_VALID'
+    ].includes(String(cause.code))
+  )
+}
 export const RETRY_DELAYS_MS = [0, 600, 1800]
 export const REQUEST_TIMEOUT_MS = 15_000
 export async function deliver(
@@ -281,9 +306,12 @@ export async function deliver(
   validateUrl(url)
   const body = JSON.stringify(payload)
   let error = t().webhook.network
-  let attempted = false
+  let receivedResponse = false
+  let unconfirmed = false
   const canceled = () =>
-    attempted ? new UnknownDelivery(t().webhook.uncertain) : new WebhookFailure(t().webhook.aborted)
+    receivedResponse || unconfirmed
+      ? new UnknownDelivery(t().webhook.uncertain)
+      : new WebhookFailure(t().webhook.aborted)
   for (const delay of RETRY_DELAYS_MS) {
     if (signal.aborted) throw canceled()
     if (delay)
@@ -296,7 +324,6 @@ export async function deliver(
     const attempt = AbortSignal.any([signal, timeout(REQUEST_TIMEOUT_MS)])
     let response: Response
     try {
-      attempted = true
       response = await request(url, {
         method: 'POST',
         redirect: 'manual',
@@ -304,15 +331,18 @@ export async function deliver(
         body,
         signal: attempt
       })
-    } catch {
-      if (signal.aborted) throw new UnknownDelivery(t().webhook.uncertain)
+    } catch (cause) {
+      if (!failedBeforeRequest(cause)) unconfirmed = true
+      if (signal.aborted) throw canceled()
       error = attempt.aborted ? t().webhook.timeout : t().webhook.network
       continue
     }
+    receivedResponse = true
     void response.body?.cancel().catch(() => undefined)
     if (response.ok) return payload.action_id
     error = response.status === 409 ? t().webhook.conflict + ' (409)' : t().webhook.http(response.status)
     if (response.status !== 408 && response.status !== 429 && !(response.status >= 500 && response.status < 600)) break
   }
+  if (unconfirmed) throw new UnknownDelivery(t().webhook.uncertain)
   throw new WebhookFailure(error)
 }

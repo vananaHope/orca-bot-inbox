@@ -898,6 +898,7 @@ test('a failed send unlocks the draft and a successful retry marks the row until
       click('button.item')
       await until(() => root.querySelector('.detail [role="alert"]')?.textContent === t().webhook.uncertain)
       assert.equal(root.querySelector<HTMLInputElement>('input.own')!.value, 'Later')
+      assert.equal(sent('item.answer').length, 1)
       click('.send-answer')
       await until(() => sent('item.answer').length === 2)
       finish({ sent: true })

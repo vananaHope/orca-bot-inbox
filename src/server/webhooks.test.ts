@@ -146,12 +146,61 @@ test('delivery retries transport failures and transient HTTP with identical payl
           return new AbortController().signal
         }
       ),
-      status ? new RegExp(String(status)) : (e: unknown) => e instanceof Error && e.message === t().webhook.network
+      status
+        ? new RegExp(String(status))
+        : (e: unknown) => e instanceof UnknownDelivery && e.message === t().webhook.uncertain
     )
     const retry = [0, 408, 429, 500, 503].includes(status)
     assert.deepEqual(delays, retry ? [600, 1800] : [])
     assert.deepEqual(timeouts, retry ? [15000, 15000, 15000] : [15000])
   }
+})
+
+for (const statuses of [
+  [0, 0, 0],
+  [0, 500, 503],
+  [0, 403]
+]) {
+  test('a timed-out POST remains unconfirmed after ' + statuses.join(', '), async () => {
+    const payload = actionPayload(item({ number: 1 }), { bot: 'CEO', number: 1, action: 'done' })
+    let calls = 0
+    let deadline: AbortController
+    await assert.rejects(
+      deliver(
+        'https://example.org/private',
+        payload,
+        async (_url, init) => {
+          const status = statuses[calls++]
+          if (status) return new Response(null, { status })
+          deadline.abort(new DOMException('timeout', 'TimeoutError'))
+          throw init!.signal!.reason
+        },
+        async () => {},
+        () => (deadline = new AbortController()).signal
+      ),
+      (e) => e instanceof UnknownDelivery && e.message === t().webhook.uncertain
+    )
+    assert.equal(calls, statuses.length)
+  })
+}
+
+test('DNS and connection failures before any POST exhaust as ordinary failures', async () => {
+  const payload = actionPayload(item({ number: 1 }), { bot: 'CEO', number: 1, action: 'done' })
+  const refused = Object.assign(new Error(), { syscall: 'connect', code: 'ECONNREFUSED' })
+  const causes = [{ code: 'ENOTFOUND' }, new AggregateError([refused, refused]), { code: 'UND_ERR_CONNECT_TIMEOUT' }]
+  let calls = 0
+  await assert.rejects(
+    deliver(
+      'https://example.org/private',
+      payload,
+      async () => {
+        throw new TypeError('fetch failed', { cause: causes[calls++] })
+      },
+      async () => {}
+    ),
+    (e) => e instanceof Error && !(e instanceof UnknownDelivery) && e.message === t().webhook.network
+  )
+  assert.equal(calls, 3)
 })
 
 test('pending actions refresh on four absolute delays, time out at 120s and release timers on changes or disposal', () => {
