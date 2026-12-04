@@ -66,7 +66,7 @@ export type View = {
   empty: 'none' | 'filtered' | null
 }
 
-/** Each host as the panel calls it: two hosts of one name are told apart by the end of the remote one's id. */
+/** Each host as the panel calls it: hosts of one name are told apart by as much of their ids' end as it takes. */
 export function hostNames(board: Pick<Board, 'hosts'>): Record<string, string> {
   const named = board.hosts.map((host) => ({
     id: host.id,
@@ -74,9 +74,13 @@ export function hostNames(board: Pick<Board, 'hosts'>): Record<string, string> {
     name: host.id === 'local' && host.name === 'local' ? t().panel.thisComputer : host.name
   }))
   const uses = (name: string) => named.filter((host) => host.name === name).length
-  return Object.fromEntries(
-    named.map(({ id, name }) => [id, id !== 'local' && uses(name) > 1 ? `${name} (${id.slice(-6)})` : name])
-  )
+  const labels = (length: number) =>
+    named.map(({ id, name }) => (id !== 'local' && uses(name) > 1 ? `${name} (${id.slice(-length)})` : name))
+  const longest = Math.max(0, ...named.map(({ id }) => id.length))
+  let length = 6
+  while (length < longest && new Set(labels(length)).size < named.length) length++
+  const told = labels(length)
+  return Object.fromEntries(named.map(({ id }, at) => [id, told[at]!]))
 }
 
 /** The hosts to choose from: none while no remote server is paired, so a local-only panel stays as it was. */

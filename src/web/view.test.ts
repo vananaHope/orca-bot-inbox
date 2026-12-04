@@ -294,6 +294,20 @@ test('hosts have names even when Orca gives this computer none or two of them sh
     }),
     { local: 'MyHome', 'aaaa-111111': 'MyHome (111111)', 'aaaa-222222': 'MyHome (222222)' }
   )
+  // ids that end alike show as much of their end as tells them apart, up to the whole id
+  const twins = (...ids: string[]) =>
+    Object.values(hostNames({ hosts: [srp, ...ids.map((id) => ({ id, name: 'MyHome' }))] }))
+  assert.deepEqual(twins('aa-1-000000', 'aa-2-000000'), ['SRP', 'MyHome (1-000000)', 'MyHome (2-000000)'])
+  assert.deepEqual(twins('000000', 'b000000'), ['SRP', 'MyHome (000000)', 'MyHome (b000000)'])
+  // a server that already carries the name a short suffix would make
+  const named = hostNames({
+    hosts: [
+      { id: 'aa-111111', name: 'MyHome' },
+      { id: 'bb-222222', name: 'MyHome' },
+      { id: 'cc-333333', name: 'MyHome (111111)' }
+    ]
+  })
+  assert.equal(new Set(Object.values(named)).size, 3)
   await inLanguage('en', () =>
     assert.equal(hostNames({ hosts: [{ id: 'local', name: 'local' }] }).local, 'This computer')
   )
@@ -362,6 +376,21 @@ test('the host and chat-first strings exist in both languages, the French ones i
       panel.openingChat,
       panel.replyTip('Yes', 'CEO'),
       panel.keys.send,
+      panel.botTitle('CEO', 2, 3),
+      panel.botLabel('CEO', 2),
+      panel.waitLine.needsYou,
+      panel.botAsks,
+      panel.ownAnswer,
+      panel.yourAnswer,
+      panel.writeOwn,
+      panel.write,
+      panel.you,
+      t().alreadyAnswered('CEO'),
+      t().questionChanged,
+      t().sendFailedOpenChat('why'),
+      // the name of the status itself, which these two quote, keeps its own form
+      panel.sentTo('CEO').replace(t().status.needs_you, ''),
+      panel.deliveredPending('CEO', '9:00').replace(t().status.needs_you, ''),
       remoteReadOnly,
       unknownHost
     ]
@@ -379,7 +408,12 @@ test('the host and chat-first strings exist in both languages, the French ones i
     french.filter((text, at) => text === english[at]),
     ['CEO · H']
   )
-  assert.ok(french.every((text) => !/(?<!\p{L})(?:tu|toi|ton|ta|tes|ouvre|sélectionne)(?!\p{L})/iu.test(text)))
+  assert.ok(
+    french.every(
+      (text) =>
+        !/(?<!\p{L})(?:tu|te|t['’]\p{L}+|toi|ton|ta|tes|ouvre|choisis|écris|relis|sélectionne)(?!\p{L})/iu.test(text)
+    )
+  )
   assert.match(t().panel.deliveryOnly, /push, PR, merge.*ouvrez le chat/)
   assert.match(t().remoteReadOnly, /lecture seule.*Ouvrez le chat/)
 })

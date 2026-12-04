@@ -1174,16 +1174,14 @@ export function App() {
     if ((!item.chatId && !item.bot) || openingNow.current.has(item.key)) return
     openingNow.current.add(item.key)
     setOpening([...openingNow.current])
-    setOpenNote(null)
+    // several chats can open at once: one that succeeds says nothing about another row's failure
+    const clearOwnNote = () => setOpenNote((note) => (note?.key === item.key ? null : note))
+    clearOwnNote()
     try {
       const answer = await orca.plugin.request('chat.open', { hostId: item.hostId, chatId: item.chatId, bot: item.bot })
-      setOpenNote(
-        answer.opened
-          ? answer.reason
-            ? { key: item.key, text: answer.reason, error: false }
-            : null
-          : { key: item.key, text: answer.reason ?? t().panel.chatNotOpened, error: true }
-      )
+      if (!answer.opened) setOpenNote({ key: item.key, text: answer.reason ?? t().panel.chatNotOpened, error: true })
+      else if (answer.reason) setOpenNote({ key: item.key, text: answer.reason, error: false })
+      else clearOwnNote()
     } catch (failure) {
       setOpenNote({
         key: item.key,

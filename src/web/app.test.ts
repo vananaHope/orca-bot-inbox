@@ -13,6 +13,17 @@ async function until(check: () => boolean) {
   assert.ok(check())
 }
 
+function AfterEffects({ done }: { done: () => void }) {
+  useEffect(done, [done])
+  return null
+}
+
+/** Waits for pending RPC continuations, then for Preact to flush the effects queued by that render. */
+async function settled(probe: HTMLElement): Promise<void> {
+  await new Promise<void>((done) => setImmediate(done))
+  await new Promise<void>((done) => render(html`<${AfterEffects} done=${done} />`, probe))
+}
+
 test('refresh invalidates folded details and replaces an expanded free question without blanking the screen', async () => {
   setLanguage('en')
   const dom = new JSDOM('<body><main id="root"></main></body>')
@@ -137,16 +148,8 @@ test('late detail results cannot replace later reads and failed background reads
   Object.assign(globalThis, { document: dom.window.document, window: dom.window, orca: api })
   const click = (selector: string) => root.querySelector<HTMLButtonElement>(selector)!.click()
   const refresh = () => click('button.icon-button[aria-busy]')
-  // Wait for pending RPC continuations, then for Preact to flush the effects queued by that render.
   const probe = dom.window.document.createElement('div')
-  function AfterEffects({ done }: { done: () => void }) {
-    useEffect(done, [done])
-    return null
-  }
-  const tick = async () => {
-    await new Promise<void>((done) => setImmediate(done))
-    await new Promise<void>((done) => render(html`<${AfterEffects} done=${done} />`, probe))
-  }
+  const tick = () => settled(probe)
   try {
     render(html`<${App} />`, root)
     await until(() => !!root.querySelector('button.item'))
@@ -219,6 +222,8 @@ type Panel = {
   click: (selector: string) => void
   press: (target: Element, key: string) => KeyboardEvent
   post: (board: Board) => void
+  /** Once every pending reply is drawn and its effects ran: what did not happen by then will not. */
+  settle: () => Promise<void>
 }
 
 /** Draws the panel over a board, with the worker's replies given per request; any other request fails. */
@@ -234,6 +239,7 @@ async function withPanel(
   // jsdom lays nothing out, so it has no scrollIntoView
   dom.window.HTMLElement.prototype.scrollIntoView = () => undefined
   const root = dom.window.document.querySelector('main')!
+  const probe = dom.window.document.createElement('div')
   const requests: { name: string; input: Record<string, unknown> }[] = []
   let post: (board: Board) => void = () => undefined
   const all: Record<string, (input: never) => unknown> = { 'board.load': () => ({ ...board }), ...replies }
@@ -270,10 +276,12 @@ async function withPanel(
         target.dispatchEvent(event)
         return event
       },
-      post: (next) => post(next)
+      post: (next) => post(next),
+      settle: () => settled(probe)
     })
   } finally {
     render(html`<span />`, root)
+    render(html`<span />`, probe)
     dom.window.close()
     for (const key of ['window', 'document', 'orca']) Reflect.deleteProperty(globalThis, key)
     setLanguage('en')
@@ -408,7 +416,7 @@ test('presses in a row build on each other, and an older reply does not undo the
         return { ...start, selectedHosts: hostIds }
       }
     },
-    async ({ root, click, sent }) => {
+    async ({ root, click, sent, settle }) => {
       click(`button.host[data-host="${REMOTE}"]`)
       click('button.host[data-host="env-lab"]')
       await until(() => releases.length === 2)
@@ -422,7 +430,7 @@ test('presses in a row build on each other, and an older reply does not undo the
       releases[1]!()
       await until(() => pressed(root).join() === 'true,true,true' && !root.querySelector('.hosts-note'))
       releases[0]!()
-      await new Promise((resolve) => setTimeout(resolve, 30))
+      await settle()
       assert.deepEqual(pressed(root), ['true', 'true', 'true'])
     }
   )
@@ -658,12 +666,55 @@ test('a chat opened from a folded row is asked for once at a time and says there
   )
 })
 
+test('a chat that opens late leaves the failure of another row, and clears only its own', async () => {
+  setLanguage('en')
+  const replies: Record<string, ((answer: unknown) => void)[]> = { local: [], [REMOTE]: [] }
+  await withPanel(
+    boardOf([mine(), theirs()]),
+    {
+      'chat.open': ({ hostId }: { hostId: string }) =>
+        new Promise((resolve) => {
+          replies[hostId]!.push(resolve)
+        })
+    },
+    async ({ root, settle }) => {
+      const row = (key: string) => rowOf(root, key).closest('li')!
+      const open = (key: string) => row(key).querySelector<HTMLButtonElement>('.chat')!.click()
+      const note = (key: string) => row(key).querySelector('.row-note')?.textContent?.trim() ?? null
+      const remote = `${REMOTE}:1`
+      open(remote)
+      open('1')
+      await until(() => replies.local!.length === 1 && replies[REMOTE]!.length === 1)
+      replies[REMOTE]![0]!({ opened: false, code: 'gone', reason: 'No bot home.' })
+      await until(() => note(remote) === 'No bot home.')
+      replies.local![0]!({ opened: true })
+      await until(() => row('1').querySelector('.chat')!.getAttribute('aria-busy') === 'false')
+      await settle()
+      assert.equal(note(remote), 'No bot home.')
+      // asking for another chat keeps it too
+      open('1')
+      await settle()
+      assert.equal(note(remote), 'No bot home.')
+      replies.local![1]!({ opened: true })
+      open(remote)
+      await until(() => note(remote) === null)
+      replies[REMOTE]![1]!({ opened: true, reason: 'Opened the workspace instead.' })
+      await until(() => note(remote) === 'Opened the workspace instead.')
+      open(remote)
+      await until(() => replies[REMOTE]!.length === 3)
+      replies[REMOTE]![2]!({ opened: true })
+      await settle()
+      assert.equal(note(remote), null)
+    }
+  )
+})
+
 test('the keyboard opens a remote chat with C, and Enter unfolds a remote item instead of sending', async () => {
   setLanguage('en')
   await withPanel(
     boardOf([theirs()]),
     { 'item.show': () => detailOf(theirs()), 'chat.open': () => ({ opened: true }), 'item.snooze': () => boardOf([]) },
-    async ({ root, window, press, sent }) => {
+    async ({ root, window, press, sent, settle }) => {
       press(window.document.body, 'j')
       await until(() => !!root.querySelector('li.selected'))
       const row = rowOf(root, `${REMOTE}:1`)
@@ -677,8 +728,7 @@ test('the keyboard opens a remote chat with C, and Enter unfolds a remote item i
       press(row, 'c')
       await until(() => sent('chat.open').length === 1)
       assert.equal(sent('chat.open')[0]!.hostId, REMOTE)
-      // the key handler is renewed after each render's effects
-      const settle = () => new Promise((resolve) => setTimeout(resolve, 60))
+      // the key handler is renewed by each render's effects
       await settle()
       press(row, 'ArrowLeft')
       await until(() => !root.querySelector('.detail'))
@@ -698,13 +748,13 @@ test('the keyboard opens a remote chat with C, and Enter unfolds a remote item i
 
 test('Enter on a selected local row sends its reply, but never from the row buttons or a host chip', async () => {
   setLanguage('en')
-  await withPanel(boardOf([mine()]), {}, async ({ root, window, press, sent }) => {
+  await withPanel(boardOf([mine()]), {}, async ({ root, window, press, sent, settle }) => {
     press(window.document.body, 'j')
     await until(() => !!root.querySelector('li.selected'))
     assert.equal(press(root.querySelector('li .quickbar .chat')!, 'Enter').defaultPrevented, false)
     const host = root.querySelector('button.host')!
     for (const key of ['Enter', 'c', 'r']) assert.equal(press(host, key).defaultPrevented, false)
-    await new Promise((resolve) => setTimeout(resolve, 20))
+    await settle()
     assert.equal(root.querySelector('.undo'), null)
     assert.equal(press(rowOf(root, '1'), 'Enter').defaultPrevented, true)
     await until(() => !!root.querySelector('.undo'))
@@ -724,8 +774,9 @@ test('Enter on a selected local row sends its reply, but never from the row butt
 test('long host names wrap or end in an ellipsis instead of widening a narrow sidebar', async () => {
   setLanguage('fr')
   const name = 'un-serveur-au-nom-vraiment-tres-long-pour-une-barre-laterale-etroite'
+  const title = 'un-titre-sans-aucune-espace-'.repeat(8)
   await withPanel(
-    boardOf([mine(), theirs({ hostName: name })], { hosts: [localHost, { ...remoteHost, name }] }),
+    boardOf([mine(), theirs({ hostName: name, title })], { hosts: [localHost, { ...remoteHost, name }] }),
     { 'item.show': () => detailOf(theirs()) },
     async ({ root, window }) => {
       const css = (selector: string) => window.getComputedStyle(root.querySelector(selector)!)
@@ -735,6 +786,7 @@ test('long host names wrap or end in an ellipsis instead of widening a narrow si
       const cut = ['.host .truncate', '.bot-host', '.item .host-badge', '.who .host-badge', '.open-chat .truncate']
       for (const selector of cut) assert.equal(css(selector).textOverflow, 'ellipsis', selector)
       assert.equal(css('.remote-note').overflowWrap, 'anywhere')
+      assert.equal(css('li.expanded .item .title').overflowWrap, 'anywhere')
       assert.match(root.querySelector('.open-chat')!.textContent!, /Ouvrir le chat/)
       assert.equal(root.querySelector('.remote-note')!.textContent, t().remoteReadOnly)
       assert.equal(root.querySelector('.read-only')!.textContent, 'Lecture seule')

@@ -99,7 +99,7 @@ main { padding: 10px 8px 16px; display: flex; flex-direction: column; gap: 12px;
 .item:hover { background: var(--hover); }
 .item.copied { background: color-mix(in srgb, var(--success) 14%, transparent); }
 .item .text, .item .title:not(.clamp1), .item .ask:not(.clamp1) { display: block; }
-.item .title { margin: 0; font-size: 12.5px; font-weight: 500; line-height: 1.35; }
+.item .title { margin: 0; font-size: 12.5px; font-weight: 500; line-height: 1.35; overflow-wrap: anywhere; }
 .item .number { color: var(--muted-fg); font-weight: 400; margin-right: 5px; }
 .item .ask { margin: 2px 0 0; font-size: 11.5px; color: var(--muted-fg); line-height: 1.4; }
 .item .meta { display: flex; align-items: center; gap: 6px; min-width: 0; margin: 2px 0 0; }
