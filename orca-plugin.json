@@ -86,6 +86,41 @@
         "default": 30,
         "minimum": 5,
         "maximum": 300
+      },
+      {
+        "key": "foldClosed",
+        "title": "닫힌 항목 기본 접기 (Fold closed items)",
+        "description": "패널을 열 때 닫힌 항목 묶음을 접어 둡니다. 닫힌 항목은 펼치거나 누를 때만 읽습니다. Keep the closed items section folded; closed items are read only on demand.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "foldOlderDays",
+        "title": "오래된 항목 접기 기준(일) (Fold items older than, days)",
+        "description": "이 일수 동안 활동이 없는 항목을 각 묶음의 \"오래된 항목\" 아래로 접습니다. 0이면 접지 않습니다. 0–365. Items untouched this many days fold under Older in their group; 0 never folds.",
+        "type": "integer",
+        "default": 0,
+        "minimum": 0,
+        "maximum": 365
+      },
+      {
+        "key": "foldGroups",
+        "title": "상태 묶음 기본 펼침 (Groups open by default)",
+        "description": "패널을 열 때 펼쳐 둘 상태 묶음입니다. 직접 펼치거나 접은 묶음은 새로 고쳐도 그대로 둡니다. Which status groups start open; groups you fold or unfold stay so across refreshes.",
+        "type": "string",
+        "default": "default",
+        "enum": [
+          "default",
+          "needsYou",
+          "all",
+          "none"
+        ],
+        "enumLabels": [
+          "나 필요·진행 중 펼침 (기본)",
+          "나 필요만 펼침",
+          "모두 펼침",
+          "모두 접기"
+        ]
       }
     ]
   },
