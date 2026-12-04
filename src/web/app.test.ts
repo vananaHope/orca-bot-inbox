@@ -1588,7 +1588,10 @@ test('closed rows of a host taken off the selection leave the panel, and a page 
       await until(() => root.textContent!.includes('Remote closed'))
       assert.equal(root.querySelector('.kpi[data-kpi="closedToday"] .kpi-count')!.textContent, '2')
       post(boardOf([mine()], { selectedHosts: ['local'] }))
-      await until(() => !root.textContent!.includes('Remote closed'))
+      // gone from the first render of the new selection, before any effect forgets the list
+      await new Promise<void>((done) => setImmediate(done))
+      assert.ok(root.textContent!.includes('Local closed'))
+      assert.ok(!root.textContent!.includes('Remote closed'))
       // what was read for the earlier selection is read anew, never shown for this one
       await until(() => !root.textContent!.includes('Local closed'))
       assert.ok(root.querySelector('[data-load-closed]'))

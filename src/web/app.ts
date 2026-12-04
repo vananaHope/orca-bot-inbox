@@ -1817,6 +1817,9 @@ export function App() {
   function dropClosed(): void {
     closedRequest.current++
     searchRequest.current++
+    // a read asked for right after starts from nothing, not from the rows being forgotten
+    closedNow.current = NO_CLOSED
+    searchedNow.current = null
     setClosed(NO_CLOSED)
     setSearched(null)
     setClosedPicked(null)
