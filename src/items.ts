@@ -1,9 +1,17 @@
 // Pure logic shared by the worker (reading the CLI's JSON) and the panel (grouping and sorting).
 import type { BotItem, Deadline, ItemStatus, LinkedPr } from './protocol'
-import { language, t, type RelativeDay } from './i18n.ts'
+import { t, type RelativeDay } from './i18n.ts'
 
 /** The open statuses, in the order the panel shows their groups. */
 export const STATUSES: readonly ItemStatus[] = ['needs_you', 'in_progress', 'waiting', 'planned']
+
+export function botKey(item: Pick<BotItem, 'hostId' | 'bot'>): string {
+  return JSON.stringify([item.hostId, item.bot])
+}
+
+export function itemKey(hostId: string, number: number): string {
+  return hostId === 'local' ? String(number) : `${hostId}:${number}`
+}
 
 const OPEN = new Set<string>(STATUSES)
 
@@ -230,7 +238,13 @@ function questionOf(raw: RawItem['question']): string | null {
 }
 
 /** One row of `orca bot item list --json`, or null when it is closed or not an item. */
-export function toBotItem(bot: string, raw: RawItem, now = Date.now()): BotItem | null {
+export function toBotItem(
+  bot: string,
+  raw: RawItem,
+  now = Date.now(),
+  hostId = 'local',
+  hostName = 'local'
+): BotItem | null {
   const status = raw.status
   const title = text(raw.title)
   if (typeof status !== 'string' || !OPEN.has(status) || typeof raw.number !== 'number' || !title) return null
@@ -240,6 +254,9 @@ export function toBotItem(bot: string, raw: RawItem, now = Date.now()): BotItem 
   return {
     bot,
     number: raw.number,
+    hostId,
+    hostName,
+    key: itemKey(hostId, raw.number),
     status: status as ItemStatus,
     title,
     question,
@@ -265,13 +282,7 @@ export function compareItems(a: BotItem, b: BotItem): number {
     const gap = (a.deadline.at ?? Number.MAX_SAFE_INTEGER) - (b.deadline.at ?? Number.MAX_SAFE_INTEGER)
     if (gap) return gap
   }
-  return a.createdAt - b.createdAt || a.number - b.number
-}
-
-export type Filters = { bot: string | null }
-
-export function applyFilters(items: readonly BotItem[], filters: Filters): BotItem[] {
-  return items.filter((item) => filters.bot === null || item.bot === filters.bot)
+  return a.createdAt - b.createdAt || a.number - b.number || a.key.localeCompare(b.key)
 }
 
 export type Group = { status: ItemStatus; label: string; items: BotItem[] }
@@ -316,11 +327,4 @@ export function shorten(text: string, max: number): string {
 export function whenLabel(since: number, now: number): string {
   if (now - since < 7 * DAY) return ageLabel(since, now)
   return t().shortDate(since)
-}
-
-/** Distinct values for a filter, in the alphabetical order of the language in use. */
-export function choices(values: readonly (string | null)[]): string[] {
-  return [...new Set(values.filter((value): value is string => value !== null))].sort((a, b) =>
-    a.localeCompare(b, language())
-  )
 }

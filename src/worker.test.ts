@@ -1,6 +1,6 @@
 import { assert, test } from 'orca/testing'
 import { commandFailure } from './server/exec'
-import { loadBoard, openChat, showItem } from './worker'
+import { loadHost, openChat, showItem } from './worker'
 import { DAY, NOW, inLanguage, item } from './test-fixtures'
 
 const envelope = (result: unknown) => JSON.stringify({ ok: true, result })
@@ -19,25 +19,27 @@ test('reads every local bot, skips paired-server bots, follows cursors, and name
           { name: 'Cofounder', server: { name: 'Home', on: 'Home' } }
         ]
       })
-    const bot = args[args.indexOf('--bot') + 1]
+    const bot = args.find((a) => a.startsWith('--bot='))?.slice(6)
     if (bot === 'Broken') throw new Error('bot not found')
     if (bot === 'Busy') return envelope({ items: [], nextCursor: 'more' })
-    if (!args.includes('--cursor'))
+    if (!args.some((a) => a.startsWith('--cursor=')))
       return envelope({ items: [{ number: 1, status: 'needs_you', title: 'Un', createdAt: 1 }], nextCursor: 'c1' })
     return envelope({ items: [{ number: 2, status: 'done', title: 'Deux', createdAt: 2 }], nextCursor: null })
   }
-  const board = await loadBoard(runner, async (names) => ({ [names[0]]: 'data:image/svg+xml;base64,AA' }))
+  const board = await loadHost({ id: 'local', name: 'local' }, runner, async (names) => ({
+    [names[0]]: 'data:image/svg+xml;base64,AA'
+  }))
   assert.deepEqual(
     board.items.map((row) => [row.bot, row.number]),
     [['Cofounder', 1]]
   )
   assert.deepEqual(board.failures, [
-    { bot: 'Broken', reason: 'bot not found' },
-    { bot: 'Busy', reason: 'coupé à 500 cartes' }
+    { hostId: 'local', bot: 'Broken', reason: 'bot not found' },
+    { hostId: 'local', bot: 'Busy', reason: 'coupé à 500 cartes' }
   ])
   assert.deepEqual(board.avatars, { Cofounder: 'data:image/svg+xml;base64,AA' })
   assert.ok(calls.every((args) => args.at(-1) === '--json'))
-  assert.ok(calls.every((args) => args[args.indexOf('--bot') + 1] !== 'Remote'))
+  assert.ok(calls.every((args) => args.find((a) => a.startsWith('--bot='))?.slice(6) !== 'Remote'))
   assert.ok(
     calls.every((args) => ['list', 'item'].includes(args[1]) && !['set', 'done', 'cancel', 'comment'].includes(args[2]))
   )
@@ -51,14 +53,15 @@ test('opens the exact bot chat first via --bot, falls back when closed or missin
   const exactRunner = async (args: string[]) => {
     calls.push(args)
     if (args[0] === 'bot' && args[1] === 'chats' && args[2] === 'open') {
-      assert.equal(args[args.indexOf('--bot') + 1], '매니저')
+      assert.equal(args.find((a) => a.startsWith('--bot='))?.slice(6), '매니저')
       assert.ok(args.includes('--focus'))
       return envelope({ chatId: args[3], bot: '매니저', focused: true })
     }
     throw new Error('should not fall back to agent list when bot chats open succeeds')
   }
   assert.deepEqual(await openChat(exactRunner, open, 'chat:orca_session_id:chat-1', '매니저'), { opened: true })
-  assert.deepEqual(calls, [['bot', 'chats', 'open', 'chat-1', '--bot', '매니저', '--focus', '--json']])
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0]![3], 'chat-1')
   assert.deepEqual(opened, [])
 
   // Closed chat falls back to workspace and reports closed code
@@ -208,6 +211,8 @@ test("a snooze kept here holds until its date and wins over Orca's earlier one; 
     loadedAt: NOW,
     failures: [],
     avatars: {},
+    hosts: [],
+    selectedHosts: ['local'],
     snoozedHere: [],
     items: [item({ number: 1 }), item({ number: 2, snoozedUntil: NOW + DAY }), item({ number: 3 })]
   }
@@ -216,7 +221,7 @@ test("a snooze kept here holds until its date and wins over Orca's earlier one; 
     snoozed.items.map((row) => row.snoozedUntil),
     [NOW + 2 * DAY, NOW + 3 * DAY, null]
   )
-  assert.deepEqual(snoozed.snoozedHere, [1, 2])
+  assert.deepEqual(snoozed.snoozedHere, ['1', '2'])
   assert.deepEqual(
     waitingOnYou(snoozed, NOW).map((row) => row.number),
     [3]
@@ -258,7 +263,7 @@ test('an unreadable bot keeps its items known, so its answer is no flood, and th
       [2, 'Broken']
     ]),
     [a],
-    ['Broken']
+    [{ hostId: 'local', bot: 'Broken', reason: 'offline' }]
   )
   assert.deepEqual([...known.keys()], [1, 2])
   assert.deepEqual(arrivals(known, [a, b]), [])
@@ -456,6 +461,8 @@ test('a delivered handoff keeps the item honestly in needs_you until Orca moves 
     loadedAt: NOW,
     failures: [],
     avatars: {},
+    hosts: [],
+    selectedHosts: ['local'],
     snoozedHere: [],
     items: [
       item({ number: 1, questionId: 'e1' }),

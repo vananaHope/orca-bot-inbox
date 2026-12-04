@@ -3,8 +3,6 @@ import {
   linkedPrs,
   ageLabel,
   whenLabel,
-  applyFilters,
-  choices,
   dateMention,
   deadlineOf,
   shorten,
@@ -113,6 +111,9 @@ test('a CLI row keeps what the item shows and drops closed items', () => {
     wait: null
   }
   assert.deepEqual(toBotItem('Cofounder', raw), {
+    key: '90',
+    hostId: 'local',
+    hostName: 'local',
     bot: 'Cofounder',
     number: 90,
     status: 'needs_you',
@@ -145,19 +146,14 @@ test('a CLI row keeps what the item shows and drops closed items', () => {
   assert.equal(toBotItem('Bot Father', { ...raw, question: { gist: 'Une seule ligne' } })?.question, 'Une seule ligne')
 })
 
-test('filters by bot, and counts what needs you', () => {
+test('counts what needs you', () => {
   const items = [
     item({ number: 1, bot: 'Cofounder', createdAt: NOW - 7 * DAY }),
     item({ number: 2, bot: 'Release Manager', createdAt: NOW - 2 * DAY }),
     item({ number: 3, bot: 'Release Manager', status: 'waiting', createdAt: NOW - 30 * DAY })
   ]
-  assert.deepEqual(
-    applyFilters(items, { bot: 'Release Manager' }).map((row) => row.number),
-    [2, 3]
-  )
   assert.deepEqual(needsYou(items), { count: 2, oldestAt: NOW - 7 * DAY })
   assert.deepEqual(needsYou([]), { count: 0, oldestAt: null })
-  assert.deepEqual(choices(['Écrire', 'Bot', null, 'Bot']), ['Bot', 'Écrire'])
 })
 
 test('a long question is cut at a word, a short one is kept', () => {

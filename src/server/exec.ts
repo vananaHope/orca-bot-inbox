@@ -208,8 +208,19 @@ export function commandFailure(
 }
 
 /** Runs a CLI and rejects with a structured CommandError preserving stderr and stdout JSON envelopes. */
-export function run(command: string, args: string[], input?: string, timeoutMs = 20_000): Promise<string> {
-  return new Promise((resolve, reject) => {
+export function run(
+  command: string,
+  args: string[],
+  input?: string,
+  timeoutMs = 20_000,
+  signal?: AbortSignal
+): Promise<string> {
+  // execFile can retain its signal listener after a spawn error. Scope it to this invocation.
+  const childAbort = signal && new AbortController()
+  const abort = () => childAbort?.abort(signal?.reason)
+  if (signal?.aborted) abort()
+  else signal?.addEventListener('abort', abort, { once: true })
+  return new Promise<string>((resolve, reject) => {
     let executable: string
     try {
       executable = resolveCommand(command)
@@ -222,6 +233,7 @@ export function run(command: string, args: string[], input?: string, timeoutMs =
       args,
       {
         timeout: timeoutMs,
+        signal: childAbort?.signal,
         maxBuffer: 16 * 1024 * 1024,
         env: buildEnv(),
         windowsHide: process.platform === 'win32'
@@ -234,5 +246,5 @@ export function run(command: string, args: string[], input?: string, timeoutMs =
       }
     )
     if (input !== undefined) child.stdin?.end(input)
-  })
+  }).finally(() => signal?.removeEventListener('abort', abort))
 }

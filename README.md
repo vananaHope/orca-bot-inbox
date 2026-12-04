@@ -4,7 +4,7 @@ Every item your [Orca](https://orca.dev) bots wait on you for, in one panel of t
 
 ![Bot Inbox: four bot chats struck through down to One inbox, beside the panel showing a release question with its proposed replies](assets/cover.png)
 
-It reads the bots of the Orca on this computer through the `orca` CLI, keeps reading them while Orca runs, and counts what needs you in the status bar.
+It reads local bots by default and can also read bots on selected paired Orca servers through the `orca` CLI, keeps reading them while Orca runs, and counts what needs you in the status bar.
 
 ## What you get
 
@@ -36,12 +36,12 @@ Orca shows what the plugin may do and asks you to approve it. The panel appears 
 
 The plugin runs its own code on your machine, as you, which Orca marks as **Full access**: its worker is a Node process so it can run the `orca` CLI and read the bots' mascots from disk. Here is what that code does with it.
 
-- **Your bots.** No plugin API lists bot items, so the worker runs `orca bot list` and `orca bot item list` for each bot, and `orca bot item show` when you unfold an item. Closed and canceled items are left out.
-- **Your answers.** The only thing it ever sends is the answer you press **Send answer** (or the recommended reply) for, through `orca orchestration send` to the bot that owns the item, as a message in the item's chat. The item is read again first, so an answer never lands on a question already settled or answered.
-- **Orca.** `workspace:write` is used only to show a bot's workspace when you press **Open chat**; `agent:read` to read the bots again when an agent's status settles; `notifications:show` for what newly needs you; `settings:own` for the language.
-- **Storage.** It keeps your snoozes, the answers it sent and which items you have seen in its own storage (`storage:own`), by item number.
+- **Your bots.** No plugin API lists bot items, so the worker runs `orca bot list` and `orca bot item list` for each bot, and `orca bot item show` when you unfold an item. The worker discovers paired servers with `orca environment list`. The `hosts.select` request saves the environment IDs to poll. Closed and canceled items are left out.
+- **Your answers.** Remote items are read-only in the panel. Use **Open chat** to answer on a paired server. For local items, the only thing it sends is the answer you press **Send answer** (or the recommended reply) for, through `orca orchestration send` to the bot that owns the item, as a message in the item's chat. The item is read again first, so an answer never lands on a question already settled or answered.
+- **Orca.** For a remote item, **Open chat** finds the bot home in `orca worktree ps --since 30d`. `workspace:write` shows a bot's workspace when you press **Open chat**; `agent:read` to read the bots again when an agent's status settles; `notifications:show` for what newly needs you; `settings:own` for the language.
+- **Storage.** It keeps the selected hosts, snoozes, answer receipts and seen items in its own storage (`storage:own`). Local entries use the item number and remote entries use `hostId:number`.
 
-It never changes, closes or reassigns an item, makes no network call and keeps no analytics.
+Orca handles connections to paired servers. The plugin never changes, closes or reassigns an item and keeps no analytics.
 
 ## Limits
 

@@ -1,5 +1,5 @@
 // What the panel draws, computed from the board and the person's choices, with no DOM: tested in Node.
-import { ageLabel, applyFilters, choices, groupItems, isSnoozed, needsYou, whenLabel } from '../items'
+import { botKey, ageLabel, groupItems, isSnoozed, needsYou, whenLabel } from '../items'
 import { language, t } from '../i18n'
 
 export { isSnoozed }
@@ -19,7 +19,7 @@ export type Choices = {
   uncapped: GroupKey[]
 }
 
-export type BotChip = { name: string; avatar: string | null; needsYou: number; open: number }
+export type BotChip = { key: string; name: string; avatar: string | null; needsYou: number; open: number }
 
 export type GroupView = {
   status: GroupKey
@@ -42,32 +42,38 @@ export type View = {
 }
 
 /** The bots in the strip: those with something waiting on you first, then by name. */
-function botChips(board: Board): BotChip[] {
-  return choices(board.items.map((item) => item.bot))
-    .map((name) => {
-      const own = board.items.filter((item) => item.bot === name)
-      return {
-        name,
-        avatar: board.avatars[name] ?? null,
-        needsYou: own.filter((item) => item.status === 'needs_you' && !isSnoozed(item, board.loadedAt)).length,
-        open: own.length
-      }
-    })
-    .sort((a, b) => b.needsYou - a.needsYou || a.name.localeCompare(b.name, language()))
+function botChips(board: Board, now: number): BotChip[] {
+  const groups = new Map<string, BotChip>()
+  for (const item of board.items) {
+    const key = botKey(item)
+    const chip = groups.get(key) ?? {
+      key,
+      name: item.bot,
+      avatar: item.hostId === 'local' ? (board.avatars[item.bot] ?? null) : null,
+      needsYou: 0,
+      open: 0
+    }
+    chip.open++
+    if (item.status === 'needs_you' && !isSnoozed(item, now)) chip.needsYou++
+    groups.set(key, chip)
+  }
+  return [...groups.values()].sort(
+    (a, b) => b.needsYou - a.needsYou || a.name.localeCompare(b.name, language()) || a.key.localeCompare(b.key)
+  )
 }
 
-export function buildView(board: Board, chosen: Choices): View {
-  const bots = botChips(board)
+export function buildView(board: Board, chosen: Choices, now = Date.now()): View {
+  const bots = botChips(board, now)
   // a stored choice whose bot left the board falls back to all, instead of hiding everything
-  const bot = chosen.bot !== null && bots.some((chip) => chip.name === chosen.bot) ? chosen.bot : null
-  const now = board.loadedAt
-  const filtered = applyFilters(board.items, { bot })
+  const picked = bots.find((chip) => chip.key === chosen.bot)
+  const bot = picked?.key ?? null
+  const filtered = picked ? board.items.filter((i) => botKey(i) === picked.key) : board.items
   const shown = filtered.filter((item) => !isSnoozed(item, now))
   const snoozed = filtered
     .filter((item) => isSnoozed(item, now))
-    .sort((a, b) => (a.snoozedUntil ?? 0) - (b.snoozedUntil ?? 0) || a.number - b.number)
+    .sort((a, b) => (a.snoozedUntil ?? 0) - (b.snoozedUntil ?? 0) || a.number - b.number || a.key.localeCompare(b.key))
   const { count, oldestAt } = needsYou(shown)
-  const waitingBots = new Set(shown.filter((item) => item.status === 'needs_you').map((item) => item.bot)).size
+  const waitingBots = new Set(shown.filter((item) => item.status === 'needs_you').map(botKey)).size
   const sections: { status: GroupKey; label: string; items: BotItem[] }[] = [
     ...groupItems(shown),
     ...(snoozed.length ? [{ status: 'snoozed' as const, label: t().snoozedGroup, items: snoozed }] : [])
@@ -91,8 +97,8 @@ export function buildView(board: Board, chosen: Choices): View {
     headline:
       count === 0
         ? null
-        : bot !== null
-          ? strings.forBot(bot, strings.needYou(count))
+        : picked
+          ? strings.forBot(picked.name, strings.needYou(count))
           : `${strings.needYou(count)}${waitingBots > 1 ? strings.acrossBots(waitingBots) : ''}`,
     since:
       oldestAt === null
@@ -114,20 +120,19 @@ export function isDetailFresh(detail: Pick<ItemDetail, 'questionEventId'>, item:
 
 /** Drops cached details whose questionEventId no longer matches the latest board items. */
 export function pruneStaleDetails<T extends { status: string; detail?: Pick<ItemDetail, 'questionEventId'> }>(
-  details: Record<number, T>,
-  items: readonly Pick<BotItem, 'number' | 'questionId'>[]
-): Record<number, T> {
-  const byNumber = new Map(items.map((item) => [item.number, item]))
+  details: Record<string, T>,
+  items: readonly Pick<BotItem, 'key' | 'questionId'>[]
+): Record<string, T> {
+  const byKey = new Map(items.map((item) => [item.key, item]))
   let changed = false
-  const next: Record<number, T> = {}
+  const next: Record<string, T> = {}
   for (const [key, entry] of Object.entries(details)) {
-    const number = Number(key)
-    const item = byNumber.get(number)
-    if (entry.status === 'ready' && entry.detail && (!item || !isDetailFresh(entry.detail, item))) {
+    const item = byKey.get(key)
+    if (!item || (entry.status === 'ready' && entry.detail && !isDetailFresh(entry.detail, item))) {
       changed = true
       continue
     }
-    next[number] = entry
+    next[key] = entry
   }
   return changed ? next : details
 }
@@ -174,4 +179,72 @@ export function snoozeChoices(now: number): { label: string; until: number; name
   return choices
     .filter((choice, index) => choices.findIndex((other) => other.until === choice.until) === index)
     .map((choice) => ({ ...choice, name: strings.name(choice.until), when: strings.when(choice.until) }))
+}
+
+export const seenValue = (item: BotItem) => item.questionId ?? `${item.status}:${item.createdAt}`
+
+export function readSeen(value: unknown): Record<string, string> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {}
+
+  const entries = value as Record<string, string>
+  const keys = Object.keys(entries)
+  // An empty or numeric legacy store already has a local unread baseline.
+  return !keys.length || keys.some((key) => /^\d+$/.test(key)) ? { 'seen-host:local:seeded': '1', ...entries } : entries
+}
+
+const botPrefix = (hostId: string) => 'seen-bot:' + JSON.stringify(hostId) + ':'
+export const botSeenKey = (hostId: string, bot: string) => botPrefix(hostId) + bot + ':seeded'
+
+const hostSeenKey = (id: string) => 'seen-host:' + id + ':seeded'
+const seeded = (value: string | undefined) => value === '1' || value === '2'
+
+export function isUnread(item: BotItem, seen: Record<string, string> | null, now: number) {
+  return (
+    seen !== null &&
+    seeded(seen[hostSeenKey(item.hostId)]) &&
+    seen[botSeenKey(item.hostId, item.bot)] !== 'pending' &&
+    item.status === 'needs_you' &&
+    !isSnoozed(item, now) &&
+    seen[item.key] !== seenValue(item)
+  )
+}
+
+export function seedSeen(board: Board, seen: Record<string, string>) {
+  const next = { ...seen }
+  let changed = false
+  const selected = new Set(board.selectedHosts)
+  for (const marker of Object.keys(next)) {
+    if (!marker.startsWith('seen-host:') || !marker.endsWith(':seeded') || next[marker] === 'inactive') continue
+    const id = marker.slice('seen-host:'.length, -':seeded'.length)
+    if (selected.has(id)) continue
+    next[marker] = 'inactive'
+    for (const key of Object.keys(next)) if (key.startsWith(botPrefix(id)) && key.endsWith(':seeded')) delete next[key]
+    changed = true
+  }
+  for (const host of board.hosts) {
+    if (!selected.has(host.id) || !host.reachable) continue
+    const marker = hostSeenKey(host.id)
+    const first = !seeded(next[marker])
+    const read = new Set(host.readBots)
+    if (first) {
+      for (const failure of board.failures)
+        if (failure.hostId === host.id && !read.has(failure.bot)) next[botSeenKey(host.id, failure.bot)] = 'pending'
+      next[marker] = '2'
+      changed = true
+    }
+    const seedBots = new Set<string>()
+    for (const bot of read) {
+      const key = botSeenKey(host.id, bot)
+      if (!first && next[key] !== 'pending') continue
+      seedBots.add(bot)
+      delete next[key]
+      changed = true
+    }
+    if (seedBots.size) {
+      for (const row of board.items)
+        if (row.hostId === host.id && seedBots.has(row.bot) && row.status === 'needs_you')
+          next[row.key] = seenValue(row)
+    }
+  }
+  return changed ? next : seen
 }

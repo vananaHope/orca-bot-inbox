@@ -1,0 +1,1136 @@
+import { assert, test, mountWorker, mockHost, hostError } from 'orca/testing'
+import type { OrcaWorkerApi } from 'orca/worker'
+import activate, { loadHost, waitingOnYou } from './worker'
+import { CommandError } from './server/exec'
+import { hostPoller, serialQueue } from './server/polling'
+import { item } from './test-fixtures'
+import { isUnread, buildView, seedSeen, readSeen } from './web/view'
+import type { Board } from './protocol'
+
+const remote = 'rho'
+const argsFor = (args: string[], name: string) =>
+  args.find((arg) => arg.startsWith('--' + name + '='))?.slice(name.length + 3)
+const envelope = (result: unknown) => JSON.stringify({ ok: true, result })
+const home = {
+  hostId: 'runtime:rho',
+  botHome: true,
+  workspaceKind: 'folder-workspace',
+  bot: 'CEO',
+  worktreeId: 'folder:79037aeb-9346-4c62-a99b-06ffb25b5c40'
+}
+function gate() {
+  let release!: () => void
+  const promise = new Promise<void>((resolve) => (release = resolve))
+  return { promise, release }
+}
+function fixture() {
+  const state = {
+    environments: [{ id: remote, name: 'Rho' }, null, 42, { id: '--pairing-code' }, { id: 'bad\nname' }] as unknown[],
+    remoteBots: [{ name: 'CEO' }, { name: 'CEO' }, { name: 'other', server: 'other' }],
+    discovery: async () => {},
+    beforeRemote: async () => {},
+    localOffline: false,
+    localNumbers: [14],
+    remoteNumbers: [14],
+    rows: [home] as unknown[],
+    truncated: false,
+    omitted: [] as string[],
+    calls: [] as string[][],
+    cursor: null as string | null
+  }
+  const runner = async (args: string[], timeout?: number, _signal?: AbortSignal) => {
+    state.calls.push(args)
+    const environment = argsFor(args, 'environment')
+    if (environment) {
+      assert.equal(environment, remote)
+      assert.ok(timeout && timeout <= 8_000 && timeout > 0)
+    } else assert.equal(timeout, undefined)
+    const command = args.slice(0, 2).join(' ')
+    if (command === 'host list') return envelope({ hosts: [{ id: 'local', machineName: 'SRP' }] })
+    if (command === 'environment list') {
+      await state.discovery()
+      return envelope({ environments: state.environments })
+    }
+    if (command === 'bot chats' && args[2] === 'open') return envelope({ chatId: args[3], focused: true })
+    if (command === 'bot list') {
+      if (environment) await state.beforeRemote()
+      else if (state.localOffline) throw new Error('local offline')
+      return envelope({ bots: environment ? state.remoteBots : [{ name: 'CEO' }] })
+    }
+    if (command === 'bot item' && args[2] === 'list') {
+      assert.equal(argsFor(args, 'bot'), 'CEO')
+      const numbers = environment ? state.remoteNumbers : state.localNumbers
+      return envelope({
+        items: (argsFor(args, 'cursor') ? [] : numbers).map((number) => ({
+          number,
+          status: 'needs_you',
+          createdAt: 1,
+          title: 'Decide',
+          question: { eventId: 'q' }
+        })),
+        nextCursor: environment && !argsFor(args, 'cursor') ? state.cursor : null
+      })
+    }
+    if (command === 'bot item' && args[2] === 'show')
+      return envelope({ item: { status: 'needs_you', owner: { name: 'CEO' }, question: { eventId: 'q' } } })
+    if (command === 'worktree ps') {
+      assert.equal(args[args.indexOf('--since') + 1], '30d')
+      return envelope({
+        worktrees: state.rows,
+        truncated: state.truncated,
+        hostScope: { omittedHostIds: state.omitted }
+      })
+    }
+    if (command === 'orchestration send' && !args.includes('--on') && !environment) return envelope({ delivered: true })
+    throw new Error('Unexpected CLI call ' + command)
+  }
+  return { state, runner }
+}
+type Setup = (api: OrcaWorkerApi) => void
+async function harness(f: ReturnType<typeof fixture>, setup?: Setup) {
+  const host = mockHost({
+    settings: { language: 'en' },
+    storage: {
+      answers: {
+        'rho:14': { question: 'q', at: 1 },
+        '999': { question: 'old', at: 1 },
+        '1000': { question: 'new', at: Date.now() + 60_000 },
+        'old-host:3': { question: 'old', at: 1 }
+      }
+    }
+  })
+  let poll!: () => Promise<Board>
+  const worker = await mountWorker(
+    {
+      default: (api) => {
+        api = { ...api, storage: { ...api.storage } }
+        setup?.(api)
+        const idle = () => undefined
+        poll = activate(api, {
+          runner: f.runner,
+          avatars: async () => ({ CEO: 'local-mascot' }),
+          interval: idle as unknown as typeof setInterval,
+          later: idle as unknown as typeof setTimeout
+        }).refresh
+      }
+    },
+    { host }
+  )
+  return { worker, host, poll }
+}
+const answer = { number: 14, answers: [{ question: 'Decide', reply: 'Yes' }], expectedQuestionEventId: 'q' }
+const settle = () => new Promise<void>((resolve) => setImmediate(resolve))
+
+test('activate serves local actions during stalled discovery and a stalled remote read, and ignores superseded results', async () => {
+  const f = fixture()
+  const discovery = gate()
+  f.state.discovery = () => discovery.promise
+  const { worker, host } = await harness(f)
+  const local = await worker.request('board.load')
+  assert.deepEqual(
+    local.items.map((i) => i.key),
+    ['14']
+  )
+  assert.ok(host.callsOf('statusBar.update').length)
+  discovery.release()
+  await settle()
+  const started = gate(),
+    finish = gate()
+  f.state.beforeRemote = async () => {
+    started.release()
+    await finish.promise
+  }
+  const obsolete = worker.request('hosts.select', { hostIds: ['local', remote] })
+  await started.promise
+  assert.equal((await worker.request('item.show', { number: 14 })).key, '14')
+  assert.equal((await worker.request('chat.open', { bot: 'CEO', chatId: 'chat:local-session' })).opened, true)
+  const until = Date.now() + 100000
+  await worker.request('item.snooze', { number: 14, until })
+  assert.deepEqual(host.data().storage.snoozes, { '14': until })
+  await worker.request('item.snooze', { number: 14, until: null })
+  await worker.request('item.snooze', { number: 14, hostId: remote, until })
+  assert.deepEqual(host.data().storage.snoozes, { 'rho:14': until })
+  assert.equal((await worker.request('item.answer', answer)).sent, true)
+  const receipts = host.data().storage.answers as Record<string, { question: string; at: number }>
+  assert.equal(receipts['14'].question, 'q')
+  assert.deepEqual(receipts['rho:14'], { question: 'q', at: 1 })
+  assert.ok(receipts['old-host:3'])
+  assert.equal(receipts['999'], undefined)
+  assert.ok(receipts['1000'])
+  assert.equal((await worker.request('item.answer', answer)).sent, false)
+  const current = await worker.request('hosts.select', { hostIds: ['local'] })
+  assert.deepEqual(current.selectedHosts, ['local'])
+  finish.release()
+  await obsolete
+  assert.deepEqual((await worker.request('board.load')).selectedHosts, ['local'])
+  assert.deepEqual(host.data().storage.selectedHosts, ['local'])
+  assert.equal((await worker.request('board.load')).items.length, 1)
+})
+
+test('activate serializes overlapping selection writes and rejects unregistered or unsafe IDs', async () => {
+  const f = fixture()
+  const start = gate(),
+    finish = gate()
+  const { worker, host } = await harness(f, (api) => {
+    const set = api.storage.set.bind(api.storage)
+    api.storage.set = async (key, value) => {
+      if (key === 'selectedHosts' && Array.isArray(value) && value.includes(remote)) {
+        start.release()
+        await finish.promise
+      }
+      return set(key, value)
+    }
+  })
+  await worker.request('board.load')
+  const first = worker.request('hosts.select', { hostIds: [remote] })
+  await start.promise
+  const second = worker.request('hosts.select', { hostIds: [] })
+  await settle()
+  finish.release()
+  await Promise.all([first, second])
+  assert.deepEqual(host.data().storage.selectedHosts, ['local'])
+  for (const id of ['', '--pairing-code', 'bad\nname', 'unknown']) {
+    const beforeInvalid = f.state.calls.length
+    await assert.rejects(worker.request('hosts.select', { hostIds: [id] }))
+    await assert.rejects(worker.request('item.show', { number: 14, hostId: id }))
+    await assert.rejects(worker.request('item.snooze', { number: 14, hostId: id, until: 1 }))
+    assert.equal(f.state.calls.length, beforeInvalid)
+  }
+  const before = f.state.calls.length
+  const result = await worker.request('item.answer', { ...answer, hostId: remote })
+  assert.equal(result.sent, false)
+  assert.match(result.reason!, /Open chat/)
+  assert.equal(f.state.calls.length, before)
+})
+
+test('activate matches only a complete unique remote bot home and classifies structured host failures', async () => {
+  const f = fixture()
+  const { worker, host } = await harness(f)
+  const open = () => worker.request('chat.open', { hostId: remote, bot: 'CEO', chatId: 'chat:other' })
+  host.respond('workspace.open', { opened: true })
+  for (const rows of [
+    [],
+    [{ ...home, botHome: false }],
+    [{ ...home, workspaceKind: 'git' }],
+    [{ ...home, hostId: 'local' }],
+    [{ ...home, bot: 'Other' }],
+    [home, home],
+    [{ ...home, worktreeId: 'folder:' }]
+  ]) {
+    f.state.rows = rows
+    assert.equal((await open()).code, 'gone')
+  }
+  f.state.rows = [home]
+  f.state.truncated = true
+  assert.equal((await open()).opened, false)
+  assert.equal(host.callsOf('workspace.open').length, 0)
+  f.state.truncated = false
+  assert.equal((await open()).opened, true)
+  assert.deepEqual(host.callsOf('workspace.open'), [{ workspaceId: home.worktreeId }])
+  host.respond('workspace.open', () => {
+    throw hostError('not_permitted', 'Restricted')
+  })
+  assert.equal((await open()).code, 'permission')
+})
+
+test('per-host baselines survive discovery errors, seed on recovery and reselection, and preserve same-name identities', async () => {
+  const f = fixture()
+  f.state.localOffline = true
+  const { worker, host, poll } = await harness(f)
+  await assert.rejects(poll())
+  assert.equal(worker.posts.length, 0)
+  f.state.localOffline = false
+  await poll()
+  assert.equal(host.callsOf('notifications.show').length, 0)
+  const select = () => worker.request('hosts.select', { hostIds: ['local', remote] })
+  const board = await select()
+  assert.deepEqual(
+    board.items.map((i) => i.key),
+    ['14', 'rho:14']
+  )
+  const view = buildView(board, { bot: null, open: [], uncapped: [] })
+  assert.deepEqual(
+    view.bots.map((b) => b.avatar),
+    ['local-mascot', null]
+  )
+  assert.equal(new Set(view.bots.map((b) => b.key)).size, 2)
+  assert.match(view.headline!, /2 bots/)
+  const seen = seedSeen(board, {})
+  assert.equal(seen['rho:14'], 'q')
+  assert.equal(seen['14'], 'q')
+  assert.match((host.callsOf('statusBar.update').at(-1) as { tooltip: string }).tooltip, /2 bots/)
+  assert.equal(board.items.find((i) => i.key === 'rho:14')?.answeredAt, 1)
+  assert.equal(board.items.find((i) => i.key === '14')?.answeredAt, null)
+  assert.equal(host.callsOf('notifications.show').length, 0)
+  f.state.localOffline = true
+  const failed = await poll()
+  assert.equal(failed.items.find((i) => i.hostId === 'local')?.key, '14')
+  f.state.localOffline = false
+  f.state.discovery = async () => {
+    throw new Error('temporary discovery failure')
+  }
+  const cached = await select()
+  assert.match(cached.discoveryError!, /temporary discovery failure/)
+  assert.deepEqual(cached.failures, [])
+  const before = f.state.calls.length
+  await worker.request('item.snooze', { hostId: remote, number: 14, until: null })
+  assert.equal(f.state.calls.length, before)
+  assert.equal(host.callsOf('notifications.show').length, 0)
+  f.state.remoteNumbers.push(15)
+  await select()
+  assert.equal(host.callsOf('notifications.show').length, 1)
+  await worker.request('hosts.select', { hostIds: ['local'] })
+  await select()
+  assert.equal(host.callsOf('notifications.show').length, 1)
+  f.state.discovery = async () => {}
+  f.state.environments = []
+  const clean = await select()
+  assert.deepEqual(clean.selectedHosts, ['local'])
+  assert.deepEqual(host.data().storage.selectedHosts, ['local'])
+})
+
+test('storage read failure defaults to local and invalid remote bot names or cursors never reach the CLI', async () => {
+  const f = fixture()
+  const { worker } = await harness(f, (api) => {
+    const get = api.storage.get.bind(api.storage)
+    api.storage.get = (key) => (key === 'selectedHosts' ? Promise.reject(new Error('storage busy')) : get(key))
+  })
+  assert.deepEqual((await worker.request('board.load')).selectedHosts, ['local'])
+  f.state.remoteBots.push({ name: '--pairing-code' }, { name: 'bad\u0007name' })
+  f.state.cursor = '--environment=other'
+  const board = await worker.request('hosts.select', { hostIds: [remote] })
+  assert.equal(board.hosts.find((h) => h.id === remote)?.reachable, true)
+  assert.equal(board.failures.length, 3)
+  assert.ok(
+    !f.state.calls
+      .flat()
+      .some((arg) => arg.includes('pairing-code') || arg.includes('bad\u0007') || arg.includes('environment=other'))
+  )
+  assert.equal(
+    f.state.calls.filter((args) => argsFor(args, 'bot') === 'CEO' && argsFor(args, 'environment') === remote).length,
+    1
+  )
+})
+
+test('remote reads spend at most one host budget across batches and pages', async () => {
+  let now = 1000
+  const realNow = Date.now
+  const timeouts: number[] = []
+  try {
+    Date.now = () => now
+    await assert.rejects(
+      loadHost({ id: remote, name: 'Rho' }, async (args, timeout) => {
+        timeouts.push(timeout!)
+        if (args[1] === 'list') return envelope({ bots: Array.from({ length: 12 }, (_, i) => ({ name: String(i) })) })
+        now += timeout!
+        throw new Error('timed out')
+      })
+    )
+    assert.ok(now <= 15000)
+    assert.deepEqual(timeouts, [8000, 8000, 6000])
+  } finally {
+    Date.now = realNow
+  }
+})
+
+test('an unresponsive CLI cannot hold a host snapshot past its deadline', async () => {
+  const hung = gate()
+  const args: string[][] = []
+  let childSignal: AbortSignal | undefined
+  await assert.rejects(
+    loadHost(
+      { id: remote, name: 'Rho' },
+      async (argv, _timeout, signal) => {
+        childSignal = signal
+        args.push(argv)
+        await hung.promise
+        return envelope({ bots: [{ name: 'CEO' }] })
+      },
+      async () => ({}),
+      10
+    )
+  )
+  assert.equal(childSignal?.aborted, true)
+  hung.release()
+  await settle()
+  assert.equal(args.length, 1)
+})
+
+test('a remote outage leaves local counts intact, then seeds existing items on its first successful read', async () => {
+  const f = fixture()
+  const { worker, host } = await harness(f)
+  const choose = () => worker.request('hosts.select', { hostIds: ['local', remote] })
+  f.state.beforeRemote = async () => {
+    throw new Error('unreachable')
+  }
+  const offline = await choose()
+  assert.deepEqual(
+    offline.items.map((i) => i.key),
+    ['14']
+  )
+  assert.equal(offline.hosts.find((h) => h.id === remote)?.reachable, false)
+  assert.equal(offline.failures[0]?.hostId, remote)
+  const partial = seedSeen(offline, {})
+  f.state.beforeRemote = async () => {}
+  const online = await choose()
+  const seeded = seedSeen(online, partial)
+  assert.equal(seeded['rho:14'], 'q')
+  assert.equal(host.callsOf('notifications.show').length, 0)
+  assert.equal((await worker.request('item.show', { number: 14, hostId: remote })).key, 'rho:14')
+  f.state.cursor = 'next-page'
+  await choose()
+  assert.ok(
+    f.state.calls.some((args) => argsFor(args, 'cursor') === 'next-page' && argsFor(args, 'environment') === remote)
+  )
+})
+
+test('remote-only selection and its unread history survive a temporary discovery failure', async () => {
+  const f = fixture()
+  const { worker, host, poll } = await harness(f)
+  await worker.request('hosts.select', { hostIds: [remote] })
+  f.state.discovery = async () => {
+    throw new Error('offline')
+  }
+  const board = await poll()
+  assert.deepEqual(board.selectedHosts, [remote])
+  assert.deepEqual(
+    board.items.map((i) => i.key),
+    ['rho:14']
+  )
+  assert.deepEqual(host.data().storage.selectedHosts, [remote])
+  f.state.discovery = async () => {}
+  await poll()
+  assert.equal(host.callsOf('notifications.show').length, 0)
+})
+
+test('a late result from the previous selection cannot replace a newer read of the same remote host', async () => {
+  const f = fixture()
+  const start = gate(),
+    release = gate()
+  const run = f.runner
+  let hold = true
+  let oldSignal: AbortSignal | undefined
+  f.runner = async (args, timeout, signal) => {
+    const reply = await run(args, timeout)
+    if (hold && args[2] === 'list' && argsFor(args, 'environment') === remote) {
+      hold = false
+      oldSignal = signal
+      start.release()
+      await release.promise
+    }
+    return reply
+  }
+  const { worker } = await harness(f)
+  const select = () => worker.request('hosts.select', { hostIds: [remote] })
+  const first = select()
+  await start.promise
+  await worker.request('hosts.select', { hostIds: ['local'] })
+  assert.equal(oldSignal?.aborted, true)
+  f.state.remoteNumbers = [22]
+  const count = f.state.calls.filter((args) => argsFor(args, 'environment') === remote).length
+  const newRead = select()
+  await settle()
+  assert.equal(f.state.calls.filter((args) => argsFor(args, 'environment') === remote).length, count)
+  release.release()
+  const latest = await newRead
+  assert.deepEqual(
+    latest.items.map((i) => i.key),
+    ['rho:22']
+  )
+  await first
+  await worker.request('item.snooze', { number: 22, hostId: remote, until: null })
+  assert.deepEqual(
+    (await worker.request('board.load')).items.map((i) => i.key),
+    ['rho:22']
+  )
+})
+
+test('late successes cannot restore a discarded snapshot on a storage-only publication', async () => {
+  let saved: string[] = ['rho'],
+    iteration = 0
+  const start = gate(),
+    finish = gate()
+  let board!: Board
+  const poll = hostPoller(
+    {
+      get: async () => saved,
+      set: async (_, ids) => {
+        saved = ids as string[]
+      }
+    },
+    async () => [
+      { id: 'local', name: 'Local' },
+      { id: remote, name: remote }
+    ],
+    async (h) => {
+      const number = ++iteration
+      if (number === 1) {
+        start.release()
+        await finish.promise
+      }
+      return { items: [item({ number, hostId: h.id })], avatars: {}, failures: [] }
+    },
+    async (b) => {
+      board = b
+    },
+    () => {},
+    () => {}
+  )
+  const old = poll.refresh()
+  await start.promise
+  await poll.select(['local'])
+  await poll.select([remote])
+  finish.release()
+  await old
+  await poll.emit()
+  assert.deepEqual(
+    board.items.map((i) => i.number),
+    [3]
+  )
+})
+
+test('a rejected queue operation does not poison its successor', async () => {
+  const write = serialQueue()
+  const bad = write(async () => {
+    throw new Error('busy')
+  })
+  const good = write(async () => 42)
+  await assert.rejects(bad)
+  assert.equal(await good, 42)
+})
+
+test('a recovered host notifies only arrivals during its outage, and reselecting seeds it again', async () => {
+  const f = fixture()
+  const { worker, host } = await harness(f)
+  const select = () => worker.request('hosts.select', { hostIds: ['local', remote] })
+  await select()
+  f.state.localOffline = true
+  f.state.beforeRemote = async () => {
+    throw new Error('offline')
+  }
+  await select()
+  f.state.localOffline = false
+  f.state.beforeRemote = async () => {}
+  f.state.localNumbers.push(15)
+  f.state.remoteNumbers.push(16)
+  await select()
+  const notes = host.callsOf('notifications.show') as { body: string }[]
+  assert.deepEqual(notes.map((n) => n.body.split(' ')[0]).sort(), ['15', '16'])
+  await worker.request('hosts.select', { hostIds: ['local'] })
+  f.state.remoteNumbers.push(17)
+  await select()
+  assert.equal(host.callsOf('notifications.show').length, 2)
+})
+
+test('a broken or capped sibling bot does not disable notifications or unread dots', async () => {
+  for (const capped of [false, true]) {
+    const f = fixture(),
+      run = f.runner
+    f.state.remoteBots.push({ name: 'BAD' })
+    f.runner = async (args, ...rest) => {
+      if (argsFor(args, 'bot') === 'BAD') {
+        if (!capped) throw new Error('bad bot')
+        return envelope({
+          items: Array.from({ length: 100 }, (_, i) => ({
+            number: 1000 + i,
+            status: 'planned',
+            createdAt: 1,
+            title: 'Capped'
+          })),
+          nextCursor: 'more'
+        })
+      }
+      return run(args, ...rest)
+    }
+    const { worker, host } = await harness(f)
+    const select = () => worker.request('hosts.select', { hostIds: [remote] })
+    const partial = await select(),
+      seen = seedSeen(partial, {})
+    assert.equal(seen['rho:14'], 'q')
+    f.state.remoteNumbers.push(15)
+    const next = await select()
+    assert.equal(seedSeen(next, seen)['rho:15'], undefined)
+    assert.equal(host.callsOf('notifications.show').length, 1)
+  }
+})
+
+test('selection and pruning survive read-only storage, and a failed new selection never returns the previous board', async () => {
+  const f = fixture()
+  const { worker, host } = await harness(f, (api) => {
+    const get = api.storage.get
+    api.storage.get = async (key) => (key === 'selectedHosts' ? ['removed'] : get(key))
+    api.storage.set = async () => {
+      throw new Error('read-only')
+    }
+  })
+  assert.deepEqual((await worker.request('board.load')).selectedHosts, ['local'])
+  assert.ok(!host.callsOf('statusBar.update').some((line) => (line as { text: string }).text === 'Bots !'))
+  assert.deepEqual((await worker.request('hosts.select', { hostIds: [remote] })).selectedHosts, [remote])
+  f.state.localOffline = true
+  await assert.rejects(worker.request('hosts.select', { hostIds: ['local'] }))
+  await assert.rejects(worker.request('board.load'))
+  f.state.localOffline = false
+  assert.deepEqual(
+    (await worker.request('board.load')).items.map((i) => i.key),
+    ['14']
+  )
+})
+
+test('discovery failure reports an unknown remote count on cold start and expires a previously reachable server', async () => {
+  const f = fixture()
+  f.state.discovery = async () => {
+    throw new Error('offline')
+  }
+  const { worker, host, poll } = await harness(f, (api) => {
+    const get = api.storage.get
+    api.storage.get = async (key) => (key === 'selectedHosts' ? [remote] : get(key))
+  })
+  const cold = await worker.request('board.load')
+  assert.equal(cold.hosts.find((h) => h.id === remote)?.reachable, false)
+  assert.equal((host.callsOf('statusBar.update').at(-1) as { text: string }).text, 'Bots !')
+  f.state.discovery = async () => {}
+  await poll()
+  f.state.discovery = async () => {
+    throw new Error('offline')
+  }
+  const clock = Date.now,
+    then = clock()
+  try {
+    Date.now = () => then + 100_000
+    const stale = await poll()
+    assert.equal(stale.hosts.find((h) => h.id === remote)?.reachable, false)
+    assert.equal((host.callsOf('statusBar.update').at(-1) as { text: string }).text, 'Bots !')
+  } finally {
+    Date.now = clock
+  }
+})
+
+test('a successful empty local read keeps a partial count while the selected remote is pending or undiscovered', async () => {
+  const f = fixture()
+  const discovery = gate()
+  f.state.localNumbers = []
+  f.state.discovery = async () => {
+    await discovery.promise
+    throw new Error('offline')
+  }
+  const { host, worker } = await harness(f, (api) => {
+    const get = api.storage.get
+    api.storage.get = async (key) => (key === 'selectedHosts' ? ['local', remote] : get(key))
+  })
+  await worker.request('board.load')
+  const status = () => host.callsOf('statusBar.update').at(-1) as { text: string; tooltip: string }
+  assert.equal(status().text, 'Bots 0+')
+  assert.match(status().tooltip, /incomplete/)
+  discovery.release()
+  await settle()
+  assert.equal(status().text, 'Bots 0+')
+  assert.match(status().tooltip, /incomplete/)
+})
+
+test('periodic local polls reuse the catalog and storage-only posts cannot extend board freshness', async () => {
+  const f = fixture(),
+    { worker, host, poll } = await harness(f)
+  await worker.request('board.load')
+  await settle()
+  const discoveries = () => f.state.calls.filter((args) => args[0] === 'environment').length
+  const count = discoveries(),
+    posts = host.callsOf('statusBar.update').length
+  const board = await poll()
+  assert.equal(discoveries(), count)
+  assert.equal(host.callsOf('statusBar.update').length, posts)
+  const clock = Date.now
+  try {
+    Date.now = () => board.loadedAt + 14_000
+    const snoozed = await worker.request('item.snooze', { number: 14, until: null })
+    assert.equal(snoozed.loadedAt, board.loadedAt)
+    Date.now = () => board.loadedAt + 16_000
+    f.state.localNumbers.push(15)
+    assert.equal((await worker.request('board.load')).items.length, 2)
+  } finally {
+    Date.now = clock
+  }
+  await worker.request('board.load', { refresh: true })
+  await settle()
+  assert.equal(discoveries(), count + 1)
+})
+
+test('local writes proceed during another answer and merge receipts despite an initial storage read failure', async () => {
+  const f = fixture(),
+    run = f.runner,
+    started = gate(),
+    release = gate()
+  f.runner = async (args, ...rest) => {
+    if (args[1] === 'send' && args[args.indexOf('--item') + 1] === '14') {
+      started.release()
+      await release.promise
+    }
+    return run(args, ...rest)
+  }
+  let fail = false
+  f.state.localNumbers = [14, 15, 16]
+  const { worker, host } = await harness(f, (api) => {
+    const get = api.storage.get
+    api.storage.get = async (key) => {
+      if (key === 'answers' && fail) {
+        fail = false
+        throw new Error('busy')
+      }
+      return get(key)
+    }
+  })
+  await worker.request('board.load')
+  await settle()
+  fail = true
+  const first = worker.request('item.answer', answer)
+  await started.promise
+  try {
+    assert.equal((await worker.request('item.answer', answer)).sent, false)
+    assert.equal((await worker.request('item.answer', { ...answer, number: 15 })).sent, true)
+    await worker.request('item.snooze', { number: 16, until: Date.now() + 60000 })
+  } finally {
+    release.release()
+  }
+  assert.equal((await first).sent, true)
+  const receipts = host.data().storage.answers as Record<string, { question: string }>
+  assert.equal(receipts['14'].question, 'q')
+  assert.equal(receipts['15'].question, 'q')
+})
+
+test('a confirmed answer survives receipt storage errors without replacing unread receipts or resending', async () => {
+  const f = fixture()
+  f.state.localNumbers = [14, 15, 16]
+  let readFails = false,
+    writeFails = false
+  const { worker, host } = await harness(f, (api) => {
+    const { get, set } = api.storage
+    api.storage.get = async (key) => {
+      if (key === 'answers' && readFails) throw new Error('unreadable')
+      return get(key)
+    }
+    api.storage.set = async (key, value) => {
+      if (key === 'answers' && writeFails) throw new Error('read only')
+      return set(key, value)
+    }
+  })
+  await worker.request('board.load')
+  readFails = true
+  assert.equal((await worker.request('item.answer', answer)).sent, true)
+  assert.equal((await worker.request('item.answer', answer)).sent, false)
+  readFails = false
+  writeFails = true
+  assert.equal((await worker.request('item.answer', { ...answer, number: 15 })).sent, true)
+  assert.equal((await worker.request('item.answer', { ...answer, number: 15 })).sent, false)
+  writeFails = false
+  assert.equal((await worker.request('item.answer', { ...answer, number: 16 })).sent, true)
+  const receipts = host.data().storage.answers as Record<string, { question: string }>
+  for (const key of ['14', '15', '16', 'rho:14']) assert.equal(receipts[key].question, 'q')
+})
+
+test('matching receipts survive cleanup while a changed question loses its stale receipt', async () => {
+  const f = fixture()
+  f.state.localNumbers = [14, 15, 16]
+  const { worker, host } = await harness(f, (api) => {
+    void api.storage.set('answers', { '15': { question: 'q', at: 1 }, '16': { question: 'old', at: 1 } })
+  })
+  await worker.request('board.load')
+  await worker.request('item.answer', answer)
+  const receipts = host.data().storage.answers as Record<string, unknown>
+  assert.ok(receipts['15'])
+  assert.equal(receipts['16'], undefined)
+})
+
+test('remote open distinguishes omitted hosts, permissions and connection refusal', async () => {
+  const f = fixture(),
+    run = f.runner
+  let cliError: Error | undefined
+  f.runner = async (args, ...rest) => {
+    if (args[0] === 'worktree' && cliError) throw cliError
+    return run(args, ...rest)
+  }
+  const { worker, host } = await harness(f)
+  const open = () => worker.request('chat.open', { hostId: remote, bot: 'CEO' })
+  f.state.omitted = ['runtime:rho']
+  assert.match((await open()).reason!, /connect/)
+  assert.equal(host.callsOf('workspace.open').length, 0)
+  f.state.omitted = []
+  cliError = new CommandError('Restricted', { errorCode: 'capability_denied' })
+  assert.equal((await open()).code, 'permission')
+  cliError = undefined
+  for (const [code, message, want] of [
+    ['consent_required', 'Restricted', 'permission'],
+    ['action_failed', 'Permission denied', 'permission'],
+    ['action_failed', 'Accès refusé', 'permission'],
+    ['action_failed', 'acces refuse', 'permission'],
+    ['unavailable', 'ECONNREFUSED: connection refused', 'cli_error']
+  ]) {
+    host.respond('workspace.open', () => {
+      throw hostError(code, message)
+    })
+    assert.equal((await open()).code, want)
+  }
+})
+
+test('a saved empty local seen store keeps its meaning and a removed remote reseeds after registration', async () => {
+  const f = fixture(),
+    { worker } = await harness(f)
+  const local = await worker.request('board.load')
+  assert.equal(seedSeen(local, readSeen({}))['14'], undefined)
+  assert.equal(seedSeen(local, readSeen(null))['14'], 'q')
+  const choose = () => worker.request('hosts.select', { hostIds: ['local', remote] })
+  const seen = seedSeen(await choose(), {})
+  f.state.environments = []
+  const pruned = seedSeen(await choose(), seen)
+  assert.equal(pruned['seen-host:rho:seeded'], 'inactive')
+  f.state.environments = [{ id: remote, name: 'Rho' }]
+  await worker.request('board.load', { refresh: true })
+  await settle()
+  f.state.remoteNumbers.push(17)
+  assert.equal(seedSeen(await choose(), pruned)['rho:17'], 'q')
+})
+
+test('local selection finishes while a remote selection is validating against stalled discovery', async () => {
+  const f = fixture(),
+    discovering = gate(),
+    finish = gate()
+  f.state.discovery = async () => {
+    discovering.release()
+    await finish.promise
+  }
+  const { worker } = await harness(f)
+  const remoteChoice = worker.request('hosts.select', { hostIds: [remote] })
+  await discovering.promise
+  const board = await worker.request('hosts.select', { hostIds: ['local'] })
+  assert.deepEqual(board.selectedHosts, ['local'])
+  finish.release()
+  await remoteChoice
+  assert.deepEqual((await worker.request('board.load')).selectedHosts, ['local'])
+})
+
+test('an arrival is delivered even when selection changes while its status-bar update is pending', async () => {
+  const f = fixture(),
+    started = gate(),
+    release = gate()
+  const { worker, host, poll } = await harness(f)
+  await poll()
+  await settle()
+  host.respond('statusBar.update', async ({ text }: { text: string }) => {
+    if (text === 'Bots 2') {
+      started.release()
+      await release.promise
+    }
+    return {}
+  })
+  f.state.localNumbers.push(15)
+  const read = poll()
+  await started.promise
+  const selected = worker.request('hosts.select', { hostIds: ['local'] })
+  await settle()
+  release.release()
+  await Promise.all([read, selected])
+  const notes = host.callsOf('notifications.show') as { body: string }[]
+  assert.equal(notes.length, 1)
+  assert.match(notes[0]!.body, /^15 /)
+})
+
+async function seedHarness(id: string, initialB?: number[] | 'offline') {
+  const lists: Record<string, number[] | 'offline'> = { A: [] }
+  if (initialB !== undefined) lists.B = initialB
+  const f = fixture(),
+    run = f.runner
+  f.runner = async (args, ...rest) => {
+    if (args[0] === 'bot' && args[1] === 'list') return envelope({ bots: Object.keys(lists).map((name) => ({ name })) })
+    const bot = argsFor(args, 'bot')
+    if (!bot) return run(args, ...rest)
+    const numbers = lists[bot]
+    if (numbers === 'offline') throw new Error('offline')
+    const offset = Number(argsFor(args, 'cursor') ?? 0)
+    return envelope({
+      items: numbers.slice(offset, offset + 100).map((number) => ({
+        number,
+        status: 'needs_you',
+        createdAt: 1,
+        title: 'Decision',
+        question: { eventId: 'q' + number }
+      })),
+      nextCursor: offset + 100 < numbers.length ? String(offset + 100) : null
+    })
+  }
+  const { worker, host } = await harness(f, (api) => {
+    const get = api.storage.get
+    api.storage.get = async (key) => (key === 'selectedHosts' ? [id] : get(key))
+  })
+  const read = () => worker.request('hosts.select', { hostIds: [id] })
+  const notes = () => (host.callsOf('notifications.show') as { body: string }[]).map((note) => note.body)
+  return { lists, read, notes }
+}
+
+test('a new bot on a seeded host notifies and stays unread even if the panel missed its empty roster entry', async () => {
+  for (const id of ['local', remote])
+    for (const emptyFirst of [false, true]) {
+      const { lists, read, notes } = await seedHarness(id)
+      const saved = seedSeen(await read(), {})
+      if (emptyFirst) {
+        lists.B = []
+        await read()
+      }
+      lists.B = [50]
+      const board = await read()
+      const seen = seedSeen(board, readSeen(saved))
+      assert.deepEqual(notes(), ['50 Decision'])
+      assert.equal(isUnread(board.items[0], seen, Date.now()), true)
+    }
+})
+
+test('a continuously capped bot seeds visible items once and keeps new and previously unread questions', async () => {
+  for (const id of ['local', remote]) {
+    const numbers = Array.from({ length: 501 }, (_, index) => 50 + index)
+    const { lists, read, notes } = await seedHarness(id, numbers)
+    const first = await read()
+    assert.equal(first.items.length, 500)
+    assert.equal(first.failures[0].bot, 'B')
+    const seeded = seedSeen(first, {})
+    const question50 = first.items.find((row) => row.number === 50)!
+    assert.equal(isUnread(question50, seeded, Date.now()), false)
+    const existing = readSeen(id === 'local' ? { '9': 'q9' } : { ['seen-host:' + id + ':seeded']: '2' })
+    assert.equal(isUnread(question50, seedSeen(first, existing), Date.now()), true)
+    lists.B = [49, ...numbers]
+    const next = await read()
+    assert.equal(next.items.length, 500)
+    assert.equal(next.failures[0].bot, 'B')
+    const seen = seedSeen(next, seeded)
+    assert.deepEqual(
+      next.items.filter((row) => isUnread(row, seen, Date.now())).map((row) => row.number),
+      [49]
+    )
+    assert.deepEqual(notes(), ['49 Decision'])
+  }
+})
+
+test('only a bot that missed the initial baseline seeds on recovery, without marking its sibling read', async () => {
+  for (const id of ['local', remote]) {
+    const { lists, read, notes } = await seedHarness(id, 'offline')
+    let seen = seedSeen(await read(), {})
+    lists.A = [51]
+    lists.B = [50]
+    const recovery = await read()
+    const b = recovery.items.find((row) => row.bot === 'B')!
+    // The panel may render the recovery board before the seed effect commits.
+    assert.equal(isUnread(b, seen, Date.now()), false)
+    seen = seedSeen(recovery, seen)
+    assert.equal(seen[b.key], 'q50')
+    assert.deepEqual(
+      recovery.items.filter((row) => isUnread(row, seen, Date.now())).map((row) => row.number),
+      [51]
+    )
+    assert.deepEqual(notes(), ['51 Decision'])
+    lists.B = 'offline'
+    seen = seedSeen(await read(), seen)
+    lists.B = [50, 52]
+    const next = await read()
+    assert.equal(
+      isUnread(
+        next.items.find((row) => row.number === 52)!,
+        seedSeen(next, seen),
+        Date.now()
+      ),
+      true
+    )
+    assert.deepEqual(notes(), ['51 Decision', '52 Decision'])
+  }
+})
+
+test('legacy numeric local history preserves an unread question across the first failed bot read', async () => {
+  const { lists, read, notes } = await seedHarness('local', 'offline')
+  const seen = seedSeen(await read(), readSeen({ '9': 'q9' }))
+  lists.B = [50]
+  const recovered = await read()
+  const restored = seedSeen(recovered, readSeen(seen))
+  assert.equal(restored['9'], 'q9')
+  assert.equal(restored['50'], undefined)
+  assert.equal(isUnread(recovered.items[0], restored, Date.now()), true)
+  assert.equal(notes().length, 0)
+})
+
+test('two simultaneous board reads share one local CLI read in the same generation', async () => {
+  const f = fixture(),
+    run = f.runner,
+    started = gate(),
+    finish = gate()
+  let count = 0
+  f.runner = async (args, ...rest) => {
+    if (args[0] === 'bot' && args[1] === 'list') {
+      count++
+      started.release()
+      await finish.promise
+    }
+    return run(args, ...rest)
+  }
+  const { worker } = await harness(f)
+  await started.promise
+  const reads = [worker.request('board.load'), worker.request('board.load', { refresh: true })]
+  await settle()
+  finish.release()
+  await Promise.all(reads)
+  assert.equal(count, 1)
+})
+
+test('a cancelled generation waiting for the previous transport never launches its remote CLI', async () => {
+  const f = fixture(),
+    run = f.runner,
+    started = gate(),
+    finish = gate()
+  let remoteCalls = 0
+  f.runner = async (args, ...rest) => {
+    if (args[1] === 'list' && argsFor(args, 'environment') === remote) {
+      remoteCalls++
+      started.release()
+      await finish.promise
+    }
+    return run(args, ...rest)
+  }
+  const { worker, host } = await harness(f)
+  const choose = (id: string) => worker.request('hosts.select', { hostIds: [id] })
+  const old = choose(remote)
+  await started.promise
+  await choose('local')
+  const queued = choose(remote)
+  await settle()
+  assert.deepEqual(host.data().storage.selectedHosts, [remote])
+  await choose('local')
+  finish.release()
+  await Promise.all([old, queued])
+  assert.equal(remoteCalls, 1)
+})
+
+test('an invalid request during remote validation cannot cancel that valid choice', async () => {
+  const f = fixture(),
+    started = gate(),
+    finish = gate()
+  f.state.discovery = async () => {
+    started.release()
+    await finish.promise
+  }
+  const { worker } = await harness(f)
+  const valid = worker.request('hosts.select', { hostIds: [remote] })
+  await started.promise
+  const invalid = assert.rejects(worker.request('hosts.select', { hostIds: ['unknown'] }))
+  await settle()
+  finish.release()
+  await invalid
+  assert.deepEqual((await valid).selectedHosts, [remote])
+})
+
+test('local-only counts ignore discovery outages and report a failed local read first', async () => {
+  const f = fixture()
+  f.state.localNumbers = []
+  f.state.discovery = async () => {
+    throw new Error('directory down')
+  }
+  const { worker, host, poll } = await harness(f)
+  await worker.request('board.load')
+  await settle()
+  const status = () => host.callsOf('statusBar.update').at(-1) as { text: string; tooltip: string }
+  assert.equal(status().text, 'Bots 0')
+  assert.match(status().tooltip, /nothing needs you$/)
+  f.state.localOffline = true
+  await poll()
+  assert.equal(status().text, 'Bots !')
+  assert.match(status().tooltip, /local offline/)
+})
+
+test('status distinguishes a whole host from a bot and keeps discovery diagnostics on their own line', async () => {
+  const f = fixture(),
+    run = f.runner
+  let botError = false
+  f.runner = async (args, ...rest) => {
+    if (botError && argsFor(args, 'bot') === 'CEO' && !argsFor(args, 'environment')) throw new Error('bot error')
+    return run(args, ...rest)
+  }
+  const { worker, host } = await harness(f)
+  const choose = () => worker.request('hosts.select', { hostIds: ['local', remote] })
+  await choose()
+  f.state.beforeRemote = async () => {
+    throw new Error('connection')
+  }
+  f.state.discovery = async () => {
+    throw new Error('directory down')
+  }
+  botError = true
+  await choose()
+  const line = host.callsOf('statusBar.update').at(-1) as { tooltip: string }
+  assert.match(line.tooltip, /Server Rho/)
+  assert.match(line.tooltip, /CEO/)
+  assert.ok(!line.tooltip.includes('Server CEO'))
+  assert.match(line.tooltip, /\nCould not refresh the list of Orca servers \(directory down\)\.$/)
+  f.state.localOffline = true
+  await choose()
+  const failed = host.callsOf('statusBar.update').at(-1) as { text: string; tooltip: string }
+  assert.equal(failed.text, 'Bots !')
+  assert.match(failed.tooltip, /local offline[\s\S]*connection[\s\S]*directory down/)
+})
+
+test('a saved receipt still blocks resend during a read outage, and the same item accepts its next question', async () => {
+  const f = fixture(),
+    run = f.runner
+  let question = 'q',
+    fail = false
+  f.runner = async (args, ...rest) =>
+    args[2] === 'show'
+      ? envelope({ item: { status: 'needs_you', owner: { name: 'CEO' }, question: { eventId: question } } })
+      : run(args, ...rest)
+  const { worker } = await harness(f, (api) => {
+    const get = api.storage.get
+    api.storage.get = async (key) => {
+      if (fail && key === 'answers') throw new Error('temporary')
+      return get(key)
+    }
+  })
+  await worker.request('board.load')
+  assert.equal((await worker.request('item.answer', answer)).sent, true)
+  fail = true
+  assert.equal((await worker.request('item.answer', answer)).sent, false)
+  assert.equal(f.state.calls.filter((args) => args[1] === 'send').length, 1)
+  question = 'q2'
+  assert.equal((await worker.request('item.answer', { ...answer, expectedQuestionEventId: question })).sent, true)
+})
+
+test('remote-only seen storage seeds local on first selection', async () => {
+  const f = fixture(),
+    { worker } = await harness(f)
+  const remoteSeen = seedSeen(await worker.request('hosts.select', { hostIds: [remote] }), {})
+  const restored = readSeen(remoteSeen)
+  assert.equal(restored['seen-host:local:seeded'], undefined)
+  assert.equal(seedSeen(await worker.request('hosts.select', { hostIds: ['local'] }), restored)['14'], 'q')
+})
+
+test('storage-only publication evaluates Orca snooze expiry at the current time on both sides', async () => {
+  const f = fixture(),
+    run = f.runner
+  const deadline = Date.now() + 120000
+  f.runner = async (args, ...rest) => {
+    if (args[2] === 'list')
+      return envelope({
+        items: [{ number: 14, status: 'needs_you', title: 'Decision', snoozedUntil: deadline, createdAt: 1 }]
+      })
+    return run(args, ...rest)
+  }
+  const { worker, host } = await harness(f)
+  const before = await worker.request('board.load')
+  assert.equal(before.items[0].snoozedUntil, deadline)
+  const now = Date.now
+  try {
+    Date.now = () => deadline + 1
+    const after = await worker.request('item.snooze', { number: 15, until: null })
+    assert.equal(after.loadedAt, before.loadedAt)
+    assert.equal(waitingOnYou(after, Date.now()).length, 1)
+    assert.equal((host.callsOf('statusBar.update').at(-1) as { text: string }).text, 'Bots 1')
+    const view = buildView(after, { bot: null, open: [], uncapped: [] })
+    assert.deepEqual(
+      view.groups.map((g) => g.status),
+      ['needs_you']
+    )
+    assert.equal(view.bots[0].needsYou, 1)
+  } finally {
+    Date.now = now
+  }
+})

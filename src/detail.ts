@@ -77,7 +77,7 @@ function eventText(event: RawEvent): string | null {
 
 const sameText = (a: string, b: string) => a.replace(/\s+/g, ' ').trim() === b.replace(/\s+/g, ' ').trim()
 
-export function toItemDetail(raw: RawShow): ItemDetail {
+export function toItemDetail(raw: RawShow): Omit<ItemDetail, 'key' | 'hostId' | 'hostName'> {
   const item = raw.item ?? {}
   const asked = item.question ?? null
   const decisions = (asked?.decisions ?? []).flatMap((decision) => {

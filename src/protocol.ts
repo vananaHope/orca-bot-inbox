@@ -1,8 +1,19 @@
 // The panel <-> worker contract, declared once: src/panel.tsx and src/worker.ts both read it.
 export type ItemStatus = 'needs_you' | 'in_progress' | 'waiting' | 'planned'
 
+export type HostInfo = {
+  id: string
+  name: string
+  reachable?: boolean
+  error?: string
+  /** Bots that returned an item list, including empty lists and lists capped at 500 items. */
+  readBots?: string[]
+}
+/** Only the local host accepts panel answers. Remote items are read-only and open in the bot home. */
+export type ItemIdentity = { hostId: string; hostName: string; key: string }
+
 /** One open item of one bot, reduced to what the item itself already shows. */
-export type BotItem = {
+export type BotItem = ItemIdentity & {
   bot: string
   number: number
   status: ItemStatus
@@ -48,9 +59,9 @@ export type Deadline = {
 }
 
 /** One item to unfold, optionally with its description or history folds open. */
-export type FocusRequest = { number: number; open?: ('detail' | 'history')[]; unfold?: boolean }
+export type FocusRequest = { hostId?: string; number: number; open?: ('detail' | 'history')[]; unfold?: boolean }
 
-export type ItemDetail = {
+export type ItemDetail = ItemIdentity & {
   /** The eventId of the question this detail was loaded for, or empty string when none. */
   questionEventId: string
   /** What the bot asks, at most five, each with the replies it offers (the recommended one marked). */
@@ -66,25 +77,29 @@ export type ItemDetail = {
 }
 
 export type Board = {
+  hosts: HostInfo[]
+  discoveryError?: string
+  selectedHosts: string[]
   items: BotItem[]
   /** Bots whose items could not be read, with why. */
-  failures: { bot: string; reason: string }[]
+  failures: { wholeHost?: boolean; hostId: string; bot: string; reason: string }[]
   loadedAt: number
-  /** Each bot's mascot as Orca draws it, a data URL keyed by bot name; a bot without one is left out. */
+  /** Each local bot's mascot as Orca draws it, a data URL keyed by bot name; a bot without one is left out. */
   avatars: Record<string, string>
   /** Items this panel set aside, which it can bring back; one set aside in Orca is only shown. */
-  snoozedHere: number[]
+  snoozedHere: string[]
 }
 
 declare module 'orca' {
   interface PluginRequests {
-    /** Every open item of every bot on this computer, read through the `orca` CLI. */
-    'board.load': { output: Board }
+    /** Save the host selection and return a freshly polled board. */
+    'hosts.select': { input: { hostIds: string[] }; output: Board }
+    'board.load': { input: { refresh?: boolean } | undefined; output: Board }
     /** One item's full content, as `orca bot item show` gives it. */
-    'item.show': { input: { number: number }; output: ItemDetail }
+    'item.show': { input: { hostId?: string; number: number }; output: ItemDetail }
     /** Shows the bot's chat or workspace, where the person answers. */
     'chat.open': {
-      input: { chatId?: string | null; bot?: string }
+      input: { hostId?: string; chatId?: string | null; bot?: string }
       output: {
         opened: boolean
         reason?: string
@@ -96,6 +111,7 @@ declare module 'orca' {
     /** Sends the person's answers into the chat that owns the item, once the item still waits on them. */
     'item.answer': {
       input: {
+        hostId?: string
         number: number
         answers: { question: string; reply: string }[]
         expectedQuestionEventId?: string | null
@@ -110,7 +126,7 @@ declare module 'orca' {
       }
     }
     /** Sets an item aside until a time, or brings it back with null; kept in the plugin's own store. */
-    'item.snooze': { input: { number: number; until: number | null }; output: Board }
+    'item.snooze': { input: { hostId?: string; number: number; until: number | null }; output: Board }
   }
   interface PluginPanelEvents {
     'item.focus': FocusRequest

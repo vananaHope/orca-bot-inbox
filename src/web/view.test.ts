@@ -2,7 +2,7 @@ import { assert, test } from 'orca/testing'
 import type { Board, LinkedPr } from '../protocol'
 import { DAY, NOW, inLanguage, item } from '../test-fixtures'
 import {
-  buildView,
+  buildView as buildCurrentView,
   DEFAULT_OPEN,
   isDetailFresh,
   moreLabel,
@@ -18,8 +18,11 @@ const board = (items: Board['items'], avatars: Board['avatars'] = {}): Board => 
   failures: [],
   items,
   avatars,
+  hosts: [],
+  selectedHosts: ['local'],
   snoozedHere: []
 })
+const buildView = (data: Board, choices: Parameters<typeof buildCurrentView>[1]) => buildCurrentView(data, choices, NOW)
 const chosen = { bot: null, open: DEFAULT_OPEN, uncapped: [] }
 
 const sample = board(
@@ -79,18 +82,20 @@ test('groups come in order, waiting folded, and a long group shows six rows then
 
 test('filters narrow the list, fall back when their value left, and tell a filtered list from an empty one', () => {
   assert.deepEqual(
-    buildView(sample, { ...chosen, bot: 'Bot Father' }).groups.map((group) => group.label),
+    buildView(sample, { ...chosen, bot: JSON.stringify(['local', 'Bot Father']) }).groups.map((group) => group.label),
     ['En cours', 'En attente']
   )
-  assert.equal(buildView(sample, { ...chosen, bot: 'Bot Father' }).headline, null)
+  assert.equal(buildView(sample, { ...chosen, bot: JSON.stringify(['local', 'Bot Father']) }).headline, null)
   assert.equal(
-    buildView(sample, { ...chosen, bot: 'Release Manager' }).headline,
+    buildView(sample, { ...chosen, bot: JSON.stringify(['local', 'Release Manager']) }).headline,
     "Release Manager : 2 cartes t'attendent"
   )
-  assert.equal(buildView(sample, { ...chosen, bot: 'Gone' }).bot, null)
+  assert.equal(buildView(sample, { ...chosen, bot: JSON.stringify(['local', 'Gone']) }).bot, null)
   assert.equal(
-    buildView(board(sample.items.filter((row) => row.bot !== 'DevEx Engineer')), { ...chosen, bot: 'DevEx Engineer' })
-      .bot,
+    buildView(board(sample.items.filter((row) => row.bot !== 'DevEx Engineer')), {
+      ...chosen,
+      bot: JSON.stringify(['local', 'DevEx Engineer'])
+    }).bot,
     null
   )
   assert.equal(buildView(board([]), chosen).empty, 'none')
@@ -171,7 +176,10 @@ test('the English header counts with plurals, and the folds and snoozes read in 
     assert.equal(view.headline, '3 items need you across 2 bots')
     assert.equal(view.since, 'Oldest one waiting since Nov 17.')
     assert.equal(buildView(board([item({ number: 1, createdAt: NOW - 3 * DAY })]), chosen).headline, '1 item needs you')
-    assert.equal(buildView(sample, { ...chosen, bot: 'Release Manager' }).headline, 'Release Manager: 2 items need you')
+    assert.equal(
+      buildView(sample, { ...chosen, bot: JSON.stringify(['local', 'Release Manager']) }).headline,
+      'Release Manager: 2 items need you'
+    )
     assert.deepEqual(
       view.groups.map((group) => group.label),
       ['Needs you', 'In progress', 'Waiting']
@@ -208,5 +216,5 @@ test('stale cached details are detected and pruned when the board item moves to 
   const pruned = pruneStaleDetails(cached, updatedBoardItems)
   assert.equal(1 in pruned, false)
   assert.equal(pruned[2]?.detail?.questionEventId, 'e200')
-  assert.equal(pruned[3]?.status, 'loading')
+  assert.equal(3 in pruned, false)
 })
