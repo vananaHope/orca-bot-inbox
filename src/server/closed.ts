@@ -1,10 +1,23 @@
+import { t } from '../i18n.ts'
 import type { ClosedItem, ClosedItemSummary, ClosedPage, ClosedQuery, HostInfo, InboxItem } from '../protocol.ts'
-import { bridgeClosed } from './bridge.ts'
+import { untilAborted } from './abort.ts'
+import { bridgeClosed, RESPONSE_BYTES, measureBridgePayload } from './bridge.ts'
 
 type Batch = { rows: ClosedItemSummary[]; cut: boolean }
+export function closedQuery(value: unknown): ClosedQuery {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {}
+  const { query, hostIds, offset, limit } = value as ClosedQuery
+  if (
+    (query !== undefined && typeof query !== 'string') ||
+    (hostIds !== undefined && !(Array.isArray(hostIds) && hostIds.every((id) => typeof id === 'string'))) ||
+    [offset, limit].some((n) => n !== undefined && (!Number.isSafeInteger(n) || n < 0))
+  )
+    throw new Error(t().invalidClosedQuery)
+  return { query, hostIds, offset, limit }
+}
 export function closedCatalog(
-  load: (host: HostInfo, bot: string) => Promise<{ items: InboxItem[]; cut: boolean }>,
-  discover: (host: HostInfo) => Promise<string[]>
+  load: (host: HostInfo, bot: string, signal: AbortSignal) => Promise<{ items: InboxItem[]; cut: boolean }>,
+  discover: (host: HostInfo, signal: AbortSignal) => Promise<string[]>
 ) {
   const catalogs = new Map<string, { bots: string[]; at: number }>()
   const totals = new Map<string, { done: number; canceled: number; cut: boolean; at: number }>()
@@ -31,82 +44,108 @@ export function closedCatalog(
     }
     return { done, canceled, complete }
   }
-  const cache = new Map<string, { at: number; batch: Promise<Batch> }>()
-  function read(host: HostInfo, bot: string) {
+  const cache = new Map<string, { at: number; batch: Batch }>()
+  const lifetimes = new Map<string, AbortController>()
+  function lifetime(id: string) {
+    let controller = lifetimes.get(id)
+    if (!controller) {
+      controller = new AbortController()
+      lifetimes.set(id, controller)
+    }
+    return controller.signal
+  }
+  function erase(hostId: string, bot: string) {
+    const id = JSON.stringify([hostId, bot])
+    cache.delete(id)
+    totals.delete(id)
+  }
+  async function read(host: HostInfo, bot: string, signal: AbortSignal) {
     const key = JSON.stringify([host.id, bot])
     const old = cache.get(key)
     if (old && Date.now() - old.at < 30000) return old.batch
-    const batch = load(host, bot)
-      .then(({ items, cut }) => ({
-        rows: items
-          .filter((row): row is ClosedItem => row.status === 'done' || row.status === 'canceled')
-          .map((row) => ({
-            hostId: host.id,
-            hostName: host.name,
-            bot,
-            number: row.number,
-            uid: row.uid,
-            title: row.title.slice(0, 1024),
-            status: row.status,
-            closeNote: row.closeNote?.slice(0, 240) ?? null,
-            lastActivityAt: row.lastActivityAt,
-            version: row.version
-          })),
-        cut
+    const { items, cut } = await untilAborted(signal, () => load(host, bot, signal))
+    signal.throwIfAborted()
+    if (!catalogs.get(host.id)?.bots.includes(bot)) return { rows: [], cut: true }
+    const rows = items
+      .filter((row): row is ClosedItem => row.status === 'done' || row.status === 'canceled')
+      .map((row) => ({
+        hostId: host.id,
+        hostName: host.name,
+        bot,
+        number: row.number,
+        uid: row.uid,
+        title: row.title.slice(0, 1024),
+        status: row.status,
+        closeNote: row.closeNote?.slice(0, 240) ?? null,
+        lastActivityAt: row.lastActivityAt,
+        version: row.version
       }))
-      .then((result) => {
-        if (cache.get(key)?.batch === batch) {
-          const done = result.rows.filter((r) => r.status === 'done').length
-          totals.set(key, { at: Date.now(), done, canceled: result.rows.length - done, cut: result.cut })
-        }
-        return result
-      })
-      .catch(() => {
-        if (cache.get(key)?.batch === batch) cache.delete(key)
-        return { rows: [], cut: true }
-      })
-    cache.set(key, { at: Date.now(), batch })
-    return batch
+    const done = rows.filter((r) => r.status === 'done').length
+    totals.set(key, { at: Date.now(), done, canceled: rows.length - done, cut })
+    cache.set(key, { at: Date.now(), batch: { rows, cut } })
+    return { rows, cut }
   }
   async function page(
     query: ClosedQuery,
     hosts: HostInfo[],
-    configuredBots: Set<string>,
-    incomplete: boolean
+    registrations: Promise<Set<string>>,
+    incomplete: boolean,
+    caller: AbortSignal
   ): Promise<ClosedPage> {
     let truncated = incomplete
-    const targets: { host: HostInfo; bot: string; configured: boolean }[] = []
-    for (const host of hosts) {
-      let catalog = catalogs.get(host.id)
-      if (!catalog || Date.now() - catalog.at >= 30000) {
+    const batches = await Promise.all(
+      hosts.map(async (host) => {
+        const selected = lifetime(host.id)
+        const signal = AbortSignal.any([caller, selected, AbortSignal.timeout(12_000)])
+        const rows: ClosedItemSummary[] = []
         try {
-          catalog = { at: Date.now(), bots: await discover(host) }
-          catalogs.set(host.id, catalog)
+          const configuredBots = await untilAborted(signal, () => registrations)
+          let catalog = catalogs.get(host.id)
+          if (!catalog || Date.now() - catalog.at >= 30000) {
+            const bots = await untilAborted(signal, () => discover(host, signal))
+            signal.throwIfAborted()
+            for (const bot of catalog?.bots ?? []) if (!bots.includes(bot)) erase(host.id, bot)
+            catalog = { at: Date.now(), bots }
+            catalogs.set(host.id, catalog)
+          }
+          for (let i = 0; i < catalog.bots.length; i += 3) {
+            signal.throwIfAborted()
+            await Promise.all(
+              catalog.bots.slice(i, i + 3).map(async (bot) => {
+                try {
+                  // The host and bot identify the action target. Never shorten them to fit a page.
+                  if (measureBridgePayload([host.id, bot]).bytes > RESPONSE_BYTES - 16_384) {
+                    truncated = true
+                    return
+                  }
+                  const batch = await read(host, bot, signal)
+                  truncated ||= batch.cut
+                  const configured = configuredBots.has(JSON.stringify([host.id, bot]))
+                  rows.push(...batch.rows.map((row) => ({ ...row, webhookConfigured: configured })))
+                } catch {
+                  truncated = true
+                }
+              })
+            )
+          }
         } catch {
           truncated = true
-          continue
         }
-      }
-      for (const bot of catalog.bots)
-        targets.push({ host, bot, configured: configuredBots.has(JSON.stringify([host.id, bot])) })
-    }
-    const rows: ClosedItemSummary[] = []
-    for (let i = 0; i < targets.length; i += 3) {
-      await Promise.all(
-        targets.slice(i, i + 3).map(async ({ host, bot, configured }) => {
-          const batch = await read(host, bot)
-          truncated ||= batch.cut
-          rows.push(...batch.rows.map((r) => ({ ...r, hostName: host.name, webhookConfigured: configured })))
-        })
-      )
-    }
+        return { rows, selected }
+      })
+    )
+    caller.throwIfAborted()
+    const rows = batches.flatMap((b) => (b.selected.aborted ? [] : b.rows))
     const needle = query.query?.trim().toLowerCase() ?? ''
     const filtered = rows.filter((r) =>
       [r.title, r.closeNote, r.bot, r.hostName, r.number].join(' ').toLowerCase().includes(needle)
     )
     filtered.sort(
       (a, b) =>
-        (b.lastActivityAt ?? 0) - (a.lastActivityAt ?? 0) || a.hostId.localeCompare(b.hostId) || b.number - a.number
+        (b.lastActivityAt ?? 0) - (a.lastActivityAt ?? 0) ||
+        a.hostId.localeCompare(b.hostId) ||
+        a.bot.localeCompare(b.bot) ||
+        b.number - a.number
     )
     const offset = Number.isSafeInteger(query.offset) ? Math.max(0, query.offset!) : 0
     const limit = Number.isSafeInteger(query.limit) ? Math.max(1, Math.min(500, query.limit!)) : 50
@@ -120,7 +159,16 @@ export function closedCatalog(
   return {
     page,
     counts,
-    clear: () => {
+    clear: (hostId?: string) => {
+      if (hostId !== undefined) {
+        lifetimes.get(hostId)?.abort()
+        lifetimes.delete(hostId)
+        for (const bot of catalogs.get(hostId)?.bots ?? []) erase(hostId, bot)
+        catalogs.delete(hostId)
+        return
+      }
+      for (const controller of lifetimes.values()) controller.abort()
+      lifetimes.clear()
       cache.clear()
       catalogs.clear()
       totals.clear()

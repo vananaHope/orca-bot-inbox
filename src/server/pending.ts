@@ -8,7 +8,13 @@ export function pendingTracker(
 ) {
   const entries = new Map<
     string,
-    { controller: AbortController; wasOpen: boolean; value: PendingAction; timers: ReturnType<typeof setTimeout>[] }
+    {
+      row: InboxItem
+      controller: AbortController
+      wasOpen: boolean
+      value: PendingAction
+      timers: ReturnType<typeof setTimeout>[]
+    }
   >()
   const key = (row: InboxItem) => JSON.stringify([row.hostId, row.bot, row.number])
   function clear(id: string) {
@@ -35,11 +41,12 @@ export function pendingTracker(
     const timers = [2000, 5000, 10000, 20000].map((ms) => later(() => refresh(row, value, controller.signal), ms))
     timers.push(
       later(() => {
+        controller.abort()
         value.timedOut = true
         emit()
       }, 120000)
     )
-    entries.set(id, { controller, wasOpen: row.status !== 'done' && row.status !== 'canceled', value, timers })
+    entries.set(id, { row, controller, wasOpen: row.status !== 'done' && row.status !== 'canceled', value, timers })
   }
   function observe(rows: InboxItem[], baseline?: Set<string>) {
     for (const row of rows) {
@@ -80,5 +87,15 @@ export function pendingTracker(
   function remove(host?: string) {
     for (const [id, e] of entries) if (!host || e.value.hostId === host) clear(id)
   }
-  return { start, observe, reconcile, remove, list: () => Array.from(entries.values(), (e) => ({ ...e.value })) }
+  function closedActions(host: string) {
+    return [...entries.values()].filter((e) => !e.wasOpen && !e.value.timedOut && e.row.hostId === host)
+  }
+  return {
+    start,
+    observe,
+    reconcile,
+    remove,
+    closedActions,
+    list: () => Array.from(entries.values(), (e) => ({ ...e.value }))
+  }
 }

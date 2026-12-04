@@ -43,7 +43,7 @@ export type ClosedItemSummary = Pick<
   | 'lastActivityAt'
   | 'version'
   | 'webhookConfigured'
-> & { url?: string }
+>
 export type ClosedQuery = { hostIds?: string[]; query?: string; offset?: number; limit?: number }
 export type ClosedPage = { items: ClosedItemSummary[]; total: number; hasMore: boolean; truncated: boolean }
 export type WebhookInfo = {
@@ -51,6 +51,10 @@ export type WebhookInfo = {
   bot: string
   configured: boolean
   preview: string | null
+  secretError: boolean
+  isRemote: boolean
+}
+export type WebhookSetup = {
   shellHint: string
   supportedShells: string[]
   setupCommandPwsh: string
@@ -165,9 +169,13 @@ export type Board = {
 
 declare module 'orca' {
   interface PluginRequests {
-    'items.closed': { input: ClosedQuery | undefined; output: ClosedPage }
+    'webhook.setupCommand': { input: { hostId: string; bot: string }; output: WebhookSetup }
+    'items.closed': { input: ClosedQuery | null | undefined; output: ClosedPage }
     'webhook.save': { input: { hostId: string; bot: string; url: string }; output: Board }
-    'item.action': { input: ActionInput; output: { sent: boolean; actionId?: string; stale?: boolean; error?: string } }
+    'item.action': {
+      input: ActionInput
+      output: { sent: boolean; actionId?: string; stale?: boolean; error?: string; outcome?: 'unknown' }
+    }
     /** Save the host selection and return a freshly polled board. */
     'hosts.select': { input: { hostIds: string[] }; output: Board }
     'board.load': { input: { refresh?: boolean } | undefined; output: Board }
@@ -199,6 +207,7 @@ declare module 'orca' {
         reason?: string
         error?: string
         question?: string
+        outcome?: 'unknown'
         deliveryOnly?: boolean
       }
     }

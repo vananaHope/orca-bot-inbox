@@ -29,22 +29,48 @@ test('webhook endpoints accept HTTPS or explicit loopback HTTP only and errors m
   assert.ok(!message.includes('example.org'))
 })
 
+function keyring() {
+  const secrets = new Map<string, string>(),
+    storage = new Map<string, Awaited<ReturnType<import('orca/worker').OrcaWorkerApi['storage']['get']>>>(),
+    logs: string[] = []
+  let failed = false
+  const store = new WebhookStore(
+    {
+      get: async (k) => {
+        if (failed) throw Error('private-path')
+        return secrets.get(k) ?? null
+      },
+      set: async (k, v) => {
+        secrets.set(k, v)
+      },
+      delete: async (k) => {
+        secrets.delete(k)
+      }
+    },
+    {
+      get: async (k) => storage.get(k) ?? null,
+      set: async (k, v) => {
+        storage.set(k, v)
+      }
+    },
+    (m) => logs.push(m)
+  )
+  return {
+    store,
+    secrets,
+    storage,
+    logs,
+    fail: (value: boolean) => {
+      failed = value
+    }
+  }
+}
 test('parallel webhook writes merge by host and bot and never include bearer paths in metadata', async () => {
-  let stored = ''
-  const store = new WebhookStore({
-    get: async (k) => {
-      assert.equal(k, 'actionWebhooks')
-      return stored || null
-    },
-    set: async (k, v) => {
-      assert.equal(k, 'actionWebhooks')
-      stored = v
-    },
-    delete: async () => {}
-  })
+  const { store, secrets, storage } = keyring()
   const targets = ['local', 'remote'].map((hostId) => ({ hostId, bot: 'CEO' }))
   await Promise.all(targets.map(({ hostId, bot }) => store.save(hostId, bot, 'https://example.org/secret-' + hostId)))
-  assert.deepEqual(Object.keys(JSON.parse(stored)), ['local::CEO', 'remote::CEO'])
+  assert.deepEqual([...secrets.keys()], ['actionWebhook:local:CEO', 'actionWebhook:remote:CEO'])
+  assert.ok(!JSON.stringify([...storage]).includes('secret-'))
   const data = await store.metadata(targets)
   assert.equal(data[1]?.isRemote, true)
   assert.ok(!JSON.stringify(data).includes('secret-'))
@@ -86,7 +112,7 @@ test('action validation enforces state, required text, limits and nulls for unus
     null
   )
 })
-test('delivery retries transport failures and transient HTTP with identical payloads, ids and fresh 8s deadlines', async () => {
+test('delivery retries transport failures and transient HTTP with identical payloads, ids and fresh 15s deadlines', async () => {
   const payload = actionPayload(item({ number: 1 }), { bot: 'CEO', number: 1, action: 'done' })
   for (const status of [0, 408, 429, 500, 503, 400, 401, 403, 404]) {
     const delays: number[] = [],
@@ -113,8 +139,8 @@ test('delivery retries transport failures and transient HTTP with identical payl
       status ? new RegExp(String(status)) : (e: unknown) => e instanceof Error && e.message === t().webhook.network
     )
     const retry = [0, 408, 429, 500, 503].includes(status)
-    assert.deepEqual(delays, retry ? [500, 1500] : [])
-    assert.deepEqual(timeouts, retry ? [8000, 8000, 8000] : [8000])
+    assert.deepEqual(delays, retry ? [600, 1800] : [])
+    assert.deepEqual(timeouts, retry ? [15000, 15000, 15000] : [15000])
   }
 })
 
@@ -158,45 +184,60 @@ test('pending actions refresh on four absolute delays, time out at 120s and rele
   assert.equal(timers.size, 0)
 })
 
-test('escaped host and bot components cannot collide and one corrupt entry is isolated', async () => {
-  let data = '{"bad":false}'
-  let corrupt = false,
-    deleted = false
-  const store = new WebhookStore({
-    get: async () => {
-      if (corrupt) throw Error('keyring')
-      return data
-    },
-    set: async (_, v) => {
-      data = v
-    },
-    delete: async () => {
-      deleted = true
-    }
-  })
-  await store.save('a::b', 'c', 'https://example.org/one')
-  await store.save('a', 'b::c', 'https://example.org/two')
-  data = JSON.stringify({ ...JSON.parse(data), broken: 'invalid' })
-  assert.equal(await store.lookup('a::b', 'c'), 'https://example.org/one')
-  assert.equal(await store.lookup('a', 'b::c'), 'https://example.org/two')
+test('physical keys escape percent and colons and deletion during keyring failure preserves other registrations', async () => {
+  const { store, secrets, fail, logs } = keyring()
+  secrets.set(
+    'actionWebhooks',
+    JSON.stringify({ 'a%3Ab::c': 'https://example.org/one', broken: 3, 'a::b%3Ac': 'https://example.org/two' })
+  )
+  assert.equal(await store.lookup('a:b', 'c'), 'https://example.org/one')
+  await store.save('a%3Ab', 'c', 'https://example.org/three')
+  assert.equal(await store.lookup('a:b', 'c'), 'https://example.org/one')
+  fail(true)
+  await assert.rejects(store.lookup('a', 'b:c'))
   const meta = await store.metadata([
     { hostId: 'a', bot: '' },
-    { hostId: 'a', bot: 'b::c' }
+    { hostId: 'a', bot: 'b:c' }
   ])
   assert.equal(meta.length, 1)
   assert.equal(meta[0]?.configured, true)
-  corrupt = true
-  assert.equal(await store.lookup('a', 'b::c'), undefined)
-  await store.save('a', 'b::c', '')
-  assert.equal(deleted, true)
+  assert.equal(meta[0]?.secretError, true)
+  assert.ok(logs.includes(t().webhook.read))
+  assert.ok(!JSON.stringify(logs).includes('private-path'))
+  await store.save('a', 'b:c', '')
+  for (const pair of [
+    [' ', 'CEO'],
+    ['local', '  ']
+  ])
+    for (const url of ['', 'https://example.org/new']) await assert.rejects(store.save(pair[0]!, pair[1]!, url))
+  fail(false)
+  assert.equal(await store.lookup('a', 'b:c'), undefined)
+  assert.equal(await store.lookup('a:b', 'c'), 'https://example.org/one')
+  assert.equal(await store.lookup('a%3Ab', 'c'), 'https://example.org/three')
+})
+test('deleting one legacy registration during unreadable migration preserves unrelated legacy entries', async () => {
+  const { store, secrets, fail } = keyring()
+  secrets.set('actionWebhooks', JSON.stringify({ 'local::CEO': 'https://a.org/x', 'rho::CEO': 'https://b.org/y' }))
+  fail(true)
+  await store.save('local', 'CEO', '')
+  fail(false)
+  assert.equal(await store.lookup('local', 'CEO'), undefined)
+  assert.equal(await store.lookup('rho', 'CEO'), 'https://b.org/y')
+})
+function availableShells(candidates: string[]) {
+  const installed = candidates.filter((shell) => spawnSync(shell, ['--version']).status === 0)
+  assert.ok(installed.length > 0, 'At least one supported shell must execute the generated command')
+  return installed
+}
+test('an environment without a supported shell fails the argv check', () => {
+  assert.throws(() => availableShells([]), /At least one supported shell/)
 })
 test('supported shells round trip one trigger and literal bot names to a native command', () => {
   const bash =
     process.platform === 'win32' && spawnSync('bash', ['--version']).status !== 0
       ? 'C:/Program Files/Git/bin/bash.exe'
       : 'bash'
-  for (const shell of [bash, 'zsh', 'pwsh']) {
-    if (spawnSync(shell, ['--version']).status !== 0) continue
+  for (const shell of availableShells([bash, 'zsh', 'pwsh'])) {
     for (const bot of ['CEO', "--a'b $name; 메모"]) {
       const command = buildWebhookSetupCommand(bot, shell === 'pwsh')
       const capture = command.replace(/^orca /, "node -e 'console.log(JSON.stringify(process.argv.slice(1)))' -- ")

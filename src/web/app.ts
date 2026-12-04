@@ -34,7 +34,7 @@ export function requestPanelAction<K extends 'item.answer' | 'item.action'>(
   name: K,
   input: import('orca/host').PluginRequestInput<K>
 ) {
-  return orca.plugin.request(name, input, { timeoutMs: 45000 })
+  return orca.plugin.request(name, input, { timeoutMs: 60_000 })
 }
 
 const REFRESH_EVERY_MS = 3 * 60_000
@@ -1583,6 +1583,7 @@ export function App() {
       onToggle=${(id: string) => void pickHost(id)}
     />
     ${hostError ? html`<div class="notice danger" role="alert"><strong>${strings.hostsFailed}</strong>${hostError}</div>` : null}
+    ${board.truncated ? html`<div class="notice" role="status">${t().truncatedBoard}</div>` : null}
     <${BotStrip} bots=${view.bots} current=${view.bot} onPick=${setBot} />
     ${
       board.failures.length || discoveryError

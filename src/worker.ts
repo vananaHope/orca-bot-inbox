@@ -2,9 +2,19 @@
 // lists them, and keeps reading them while Orca runs, to count what waits on you in the status bar
 // and notify what newly does. Only an explicit panel request can send a handoff.
 import { bridgeBoard, isBoard, POST_BYTES } from './server/bridge.ts'
-import { closedCatalog } from './server/closed.ts'
+import { untilAborted } from './server/abort.ts'
+import { closedCatalog, closedQuery } from './server/closed.ts'
 import { randomUUID } from 'node:crypto'
-import { WebhookStore, WebhookFailure, actionPayload, deliver, redactUrls } from './server/webhooks.ts'
+import {
+  WebhookStore,
+  WebhookFailure,
+  actionPayload,
+  deliver,
+  redactUrls,
+  UnknownDelivery,
+  validateIdentity,
+  buildWebhookSetupCommand
+} from './server/webhooks.ts'
 import { pendingTracker } from './server/pending.ts'
 import type { PluginRequests, PluginRequestInput, PluginRequestOutput } from 'orca/host'
 import type { OrcaWorkerApi } from 'orca/worker'
@@ -256,6 +266,7 @@ export function answerBody(number: number, title: string, answers: readonly Answ
 
 export type AnswerResult = {
   sent: boolean
+  outcome?: 'unknown'
   stale?: boolean
   reason?: string
   error?: string
@@ -584,32 +595,41 @@ export default function activate(
 ) {
   let stopped = false
   let pollIntervalSec = 30
-  const hooks = new WebhookStore(orca.secrets)
+  const hooks = new WebhookStore(orca.secrets, orca.storage, (message) => orca.log(message))
+  const lifetime = new AbortController()
+  const detailChecks = new Set<string>()
+  async function checkClosed(row: InboxItem, actionId: string, signal: AbortSignal) {
+    if (signal.aborted || detailChecks.has(actionId)) return
+    detailChecks.add(actionId)
+    try {
+      const host = { id: row.hostId, name: row.hostName }
+      const { item } = await cli<ShowResult>((args, ms) => runner(args, ms, signal), showArgs(host, row.number), host)
+      if (signal.aborted || item?.owner?.name !== row.bot) return
+      const next = parseInboxItem(
+        row.bot,
+        { ...item, number: row.number, title: item.title || row.title },
+        Date.now(),
+        host.id,
+        host.name
+      )
+      if (next) {
+        const before = pending.list().length
+        pending.observe([next], new Set([actionId]))
+        if (before !== pending.list().length) {
+          closed.clear(host.id)
+          await poll.emit()
+        }
+      }
+    } catch {
+      /* The next poll retries while the action is pending. */
+    } finally {
+      detailChecks.delete(actionId)
+    }
+  }
   const pending = pendingTracker(
     (row, action, signal) => {
-      if (row.status !== 'done' && row.status !== 'canceled') {
-        void read().catch(log)
-        return
-      }
-      // Closed comments do not appear in open polls. Recheck only this item's authoritative detail.
-      const host = { id: row.hostId, name: row.hostName }
-      const scoped: Runner = (args, ms) => runner(args, ms, signal)
-      void cli<ShowResult>(scoped, showArgs(host, row.number), host)
-        .then(async ({ item }) => {
-          if (signal.aborted || item?.owner?.name !== row.bot) return
-          const next = parseInboxItem(
-            row.bot,
-            { ...item, number: row.number, title: item.title || row.title },
-            Date.now(),
-            host.id,
-            host.name
-          )
-          if (next) {
-            pending.observe([next], new Set([action.actionId]))
-            await poll.emit()
-          }
-        })
-        .catch(() => undefined)
+      if ((row.status !== 'done' && row.status !== 'canceled') || action.action === 'reopen') void read().catch(log)
+      else void checkClosed(row, action.actionId, signal)
     },
     () => void poll.emit().catch(log),
     later
@@ -618,10 +638,21 @@ export default function activate(
     if (!stopped && poll.board().selectedHosts.includes(row.hostId)) pending.start(row, action, id)
   }
   const closed = closedCatalog(
-    (host, bot) => listBotItems(runner, bot, host, true),
-    (host) => botNames(runner, host)
+    (host, bot, signal) =>
+      listBotItems(
+        (args, ms) => {
+          signal.throwIfAborted()
+          return runner(args, ms, signal)
+        },
+        bot,
+        host,
+        true
+      ),
+    (host, signal) => botNames((args, ms) => runner(args, ms, signal), host)
   )
   const flight = new Map<string, { seq: number; host: string; controller: AbortController }>()
+  // Canceled transports may confirm delivery after a newer question has been answered.
+  const deliveries = new Map<string, { active: number; confirmedAnswer: number }>()
   let sequence = 0
   function cancelHost(host?: string) {
     for (const [key, f] of flight)
@@ -806,8 +837,11 @@ export default function activate(
     const baseline = new Set(pending.list().map((a) => a.actionId))
     const result = await loadHost(host, guarded, avatars, 14000, signal)
     if (!signal.aborted && !stopped) {
+      const before = pending.list().length
       pending.observe(result.items, baseline)
       pending.reconcile(host.id, result.items, result.failures, baseline)
+      if (before !== pending.list().length) closed.clear(host.id)
+      for (const e of pending.closedActions(host.id)) void checkClosed(e.row, e.value.actionId, e.controller.signal)
     }
     return result
   }
@@ -820,12 +854,15 @@ export default function activate(
       known.delete(id)
       pending.remove(id)
       cancelHost(id)
-      closed.clear()
+      closed.clear(id)
     },
     log
   )
   async function read(force = false) {
-    if (force) clearDetails()
+    if (force) {
+      clearDetails()
+      closed.clear()
+    }
     await poll.refresh(false, force)
     return latest && poll.matchesSelection(latest.selectedHosts) ? latest : poll.board()
   }
@@ -893,23 +930,33 @@ export default function activate(
   function currentBoard() {
     return latest && poll.matchesSelection(latest.selectedHosts) ? latest : poll.board()
   }
-  handle('items.closed', async (query = {}) => {
-    await poll.ready
-    const ids = poll.board().selectedHosts.filter((id) => !query.hostIds || query.hostIds.includes(id))
-    const resolved = await Promise.allSettled(ids.map((id) => poll.resolve(id)))
-    const hosts = resolved.flatMap((r) => (r.status === 'fulfilled' ? [r.value] : []))
-    const metadata = await hooks.metadata([], ids).catch(() => [])
-    const configured = new Set(metadata.filter((m) => m.configured).map(botKey))
-    const page = await closed.page(
-      query,
-      hosts,
-      configured,
-      resolved.some((r) => r.status === 'rejected')
-    )
-    await poll.emit().catch(log)
+  handle('items.closed', async (input, caller) => {
+    const query = closedQuery(input)
+    const signal = AbortSignal.any([caller, lifetime.signal])
+    await untilAborted(signal, () => poll.ready)
+    const board = poll.board()
+    const ids = board.selectedHosts.filter((id) => !query.hostIds || query.hostIds.includes(id))
+    signal.throwIfAborted()
+    const hosts = board.hosts.filter((h) => ids.includes(h.id))
+    const configured = hosts.length
+      ? hooks.configuredBots().catch(() => new Set<string>())
+      : Promise.resolve(new Set<string>())
+    const page = await closed.page(query, hosts, configured, hosts.length !== ids.length, caller)
+    if (!stopped) void poll.emit().catch(log)
     return page
   })
+  handle('webhook.setupCommand', ({ hostId, bot }) => {
+    validateIdentity(hostId, bot)
+    return {
+      isRemote: hostId !== 'local',
+      setupCommand: buildWebhookSetupCommand(bot),
+      setupCommandPwsh: buildWebhookSetupCommand(bot, true),
+      supportedShells: ['bash', 'zsh', 'PowerShell 7 (pwsh)'],
+      shellHint: t().shellHint
+    }
+  })
   handle('webhook.save', async ({ hostId, bot, url }) => {
+    validateIdentity(hostId, bot)
     if (url !== '') {
       if (!latest) await read()
       const b = currentBoard()
@@ -929,11 +976,12 @@ export default function activate(
     return currentBoard()
   })
   async function receipt(key: string, question: string) {
+    unpersisted[key] = { question, at: Date.now() }
     await write(async () => {
-      unpersisted[key] = { question, at: Date.now() }
       const stored = await storedAnswers().catch(() => null)
       if (!stored) return
-      const sent = { ...stored, ...unpersisted }
+      const confirmed = { ...unpersisted }
+      const sent = { ...stored, ...confirmed }
       // Prune only hosts with a complete snapshot. Offline and unselected hosts keep their receipts.
       if (latest) {
         const questions = new Map(poll.board().items.map((i) => [i.key, i.questionId]))
@@ -943,11 +991,11 @@ export default function activate(
         }
       }
       // This delivery always wins over an older polling snapshot used for pruning.
-      sent[key] = unpersisted[key]
+      Object.assign(sent, confirmed)
       try {
         await orca.storage.set(ANSWERS_KEY, sent)
         savedAnswers = sent
-        for (const persisted of Object.keys(unpersisted)) delete unpersisted[persisted]
+        for (const [k, v] of Object.entries(confirmed)) if (unpersisted[k] === v) delete unpersisted[k]
       } catch (error) {
         orca.log(messageOf(error))
       }
@@ -960,20 +1008,29 @@ export default function activate(
     replies?: Reply[]
   ): Promise<AnswerResult & { actionId?: string }> {
     const { hostId = 'local', number, action, expectedVersion } = input
+    if (
+      !replies &&
+      (typeof hostId !== 'string' || !hostId.trim() || typeof input.bot !== 'string' || !input.bot.trim())
+    )
+      return { sent: false, error: t().webhook.identity, reason: t().webhook.identity }
     const key = itemKey(hostId, number)
     if (flight.has(key)) return { sent: false, reason: t().answerInFlight, error: t().answerInFlight }
+    const order = deliveries.get(key) ?? { active: 0, confirmedAnswer: 0 }
+    order.active++
+    deliveries.set(key, order)
     const seq = ++sequence,
       controller = new AbortController()
     flight.set(key, { seq, controller, host: hostId })
     answering.add(key)
-    const signal = AbortSignal.any([caller, controller.signal, AbortSignal.timeout(40000)])
+    const deadline = AbortSignal.timeout(52_000)
+    const signal = AbortSignal.any([caller, controller.signal, deadline])
     const guarded: Runner = (args, timeout) => {
       signal.throwIfAborted()
       return runner(args, timeout, signal)
     }
-    const stale = () => {
+    const stale = (reason = t().questionChanged) => {
       void read().catch(log)
-      return { sent: false, stale: true, error: t().questionChanged, reason: t().questionChanged }
+      return { sent: false, stale: true, error: reason, reason }
     }
     let webhookBoundary = !replies
     try {
@@ -984,7 +1041,7 @@ export default function activate(
       }
       const row = board.items.find((r) => r.key === key)
       if (input.bot && row && input.bot !== row.bot) throw new WebhookFailure(t().webhook.unknown)
-      const host = await poll.resolve(hostId)
+      const host = await untilAborted(signal, () => poll.resolve(hostId))
       const snapshot = row && snapshots.get(snapshotKey(row))
       if (row) snapshots.delete(snapshotKey(row))
       const expectedQuestion =
@@ -1000,39 +1057,49 @@ export default function activate(
         !!expectedQuestion &&
         expectedQuestion === row.questionId
       const target = row?.bot || input.bot
-      let url = target ? await hooks.lookup(hostId, target) : undefined
+      let url = target ? await untilAborted(signal, () => hooks.lookup(hostId, target)) : undefined
       webhookBoundary ||= !!url
-      if (hostId !== 'local' && !url && replies)
+      if (target && hostId !== 'local' && !url && replies)
         return { sent: false, error: t().remoteReadOnly, reason: t().remoteReadOnly }
       if (!url && !replies) throw new WebhookFailure(t().webhook.unavailable)
-      let verified: InboxItem | null = row ?? null
-      let raw: ShowResult | undefined
-      if (action === 'answer_decision' || !verified) {
-        raw = fresh ? snapshot!.raw : await cli<ShowResult>(guarded, showArgs(host, number), host)
-        const detail = raw.item
-        if (!detail || typeof detail.owner?.name !== 'string' || (target && detail.owner.name !== target))
-          return stale()
-        verified = parseInboxItem(
-          detail.owner.name,
-          { ...detail, number, title: detail.title || row?.title || String(number) },
-          Date.now(),
-          hostId,
-          host.name
-        )
-        if (
-          !verified ||
-          (action === 'answer_decision' &&
-            (verified.status !== 'needs_you' ||
-              (expectedQuestion !== undefined && (expectedQuestion ?? '') !== (verified.questionId ?? ''))))
-        )
-          return stale()
-        if (!target) {
-          url = await hooks.lookup(hostId, verified.bot)
-          webhookBoundary ||= !!url
-        }
+      let raw: ShowResult
+      try {
+        raw =
+          !url && fresh
+            ? snapshot!.raw
+            : await untilAborted(signal, () => cli<ShowResult>(guarded, showArgs(host, number), host))
+      } catch (error) {
+        if (webhookBoundary) throw new WebhookFailure(t().webhook.detail)
+        throw error
       }
-      if (!verified) throw new WebhookFailure(t().webhook.unknown)
-      const previous = action === 'answer_decision' ? (await answered())[key]?.question : null
+
+      const detail = raw.item
+      if (!target && typeof detail?.owner?.name === 'string') {
+        const bot = detail.owner.name
+        url = await untilAborted(signal, () => hooks.lookup(hostId, bot))
+        webhookBoundary ||= !!url
+        if (hostId !== 'local' && !url) return { sent: false, error: t().remoteReadOnly, reason: t().remoteReadOnly }
+      }
+      if (!url && replies && hostId === 'local' && detail?.status !== 'needs_you') return stale(t().noLongerNeedsYou)
+      if (!detail || typeof detail.owner?.name !== 'string' || (target && detail.owner.name !== target)) return stale()
+      const verified = parseInboxItem(
+        detail.owner.name,
+        { ...detail, number, title: detail.title || row?.title || String(number) },
+        Date.now(),
+        hostId,
+        host.name
+      )
+      if (
+        !verified ||
+        ((action === 'done' || action === 'cancel') &&
+          (verified.status === 'done' || verified.status === 'canceled')) ||
+        (action === 'reopen' && verified.status !== 'done' && verified.status !== 'canceled') ||
+        (action === 'answer_decision' &&
+          (verified.status !== 'needs_you' ||
+            (expectedQuestion !== undefined && (expectedQuestion ?? '') !== (verified.questionId ?? ''))))
+      )
+        return stale(action === 'answer_decision' ? t().questionChanged : t().webhook.state)
+      const previous = action === 'answer_decision' ? (await untilAborted(signal, answered))[key]?.question : null
       if (verified.questionId && previous === verified.questionId)
         throw new WebhookFailure(t().alreadyAnswered(verified.bot))
       let result: AnswerResult, actionId: string
@@ -1042,7 +1109,7 @@ export default function activate(
         actionId = 'act_' + randomUUID()
       } else {
         if (!url) throw new WebhookFailure(t().webhook.unavailable)
-        const fields = { ...input, expectedVersion: action === 'answer_decision' ? verified.version : expectedVersion }
+        const fields = { ...input, expectedVersion: verified.version }
         const pairs = replies?.map(({ question, reply, selectedOption }) => {
           if (
             !question?.trim() ||
@@ -1085,22 +1152,35 @@ export default function activate(
           question: action === 'answer_decision' ? (verified.questionId ?? '') : undefined
         }
       }
-      if (signal.aborted || flight.get(key)?.seq !== seq) throw new WebhookFailure(t().webhook.aborted)
+      if (!result.sent) signal.throwIfAborted()
       if (result.sent) {
-        track(verified, action, actionId)
-        if (result.question) await receipt(key, result.question)
-        closed.clear()
-        await poll.emit().catch(log)
+        if (flight.get(key)?.seq === seq) track(verified, action, actionId)
+        let persist = Promise.resolve()
+        if (result.question && seq > order.confirmedAnswer) {
+          order.confirmedAnswer = seq
+          persist = receipt(key, result.question)
+        }
+        closed.clear(hostId)
+        const published = persist.then(() => (stopped ? undefined : poll.emit())).catch(log)
+        if (!signal.aborted) await untilAborted(signal, () => published).catch(() => undefined)
       }
       return { ...result, actionId: result.sent ? actionId : undefined }
     } catch (error) {
+      const timedOut = signal.aborted && (signal.reason === deadline.reason || signal.reason?.name === 'TimeoutError')
+      if (error instanceof UnknownDelivery) {
+        const reason = timedOut ? t().webhook.timeout + ' · ' + error.message : error.message
+        return { sent: false, outcome: 'unknown', reason, error: reason }
+      }
       const reason = signal.aborted
-        ? t().webhook.aborted
+        ? timedOut
+          ? t().webhook.timeout
+          : t().webhook.aborted
         : webhookBoundary && !(error instanceof WebhookFailure)
           ? t().webhook.network
-          : redactUrls(error) || t().webhook.network
+          : redactUrls(error) || t().webhook.detail
       return { sent: false, reason, error: reason }
     } finally {
+      if (--order.active === 0) deliveries.delete(key)
       if (flight.get(key)?.seq === seq) {
         flight.delete(key)
         answering.delete(key)
@@ -1182,6 +1262,7 @@ export default function activate(
   })
   stopWorker = () => {
     stopped = true
+    lifetime.abort()
     cancelInterval(pollTimer)
     clearTimeout(settle)
     settingsSubscription?.dispose()

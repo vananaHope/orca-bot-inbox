@@ -1,4 +1,4 @@
-import { measureBridgePayload } from './server/bridge'
+import { bridgeBoard, bridgeClosed, measureBridgePayload } from './server/bridge'
 import { assert, test, mountWorker, mockHost, hostError } from 'orca/testing'
 import type { OrcaWorkerApi } from 'orca/worker'
 import activate, { loadHost, waitingOnYou } from './worker'
@@ -114,6 +114,7 @@ async function harness(f: ReturnType<typeof fixture>, setup?: Setup, options: Pa
           panels: { ...api.panels },
           secrets: { ...api.secrets },
           settings: { ...api.settings },
+          events: { ...api.events },
           storage: { ...api.storage }
         }
         setup?.(api)
@@ -1507,7 +1508,7 @@ test('authoritative webhook answers use the detail version and preserve selected
   )
   assert.equal(bodies.length, 1)
 })
-test('item.action locks across both RPCs, rejects obsolete versions and persists the decision receipt', async () => {
+test('item.action locks across both RPCs, refreshes obsolete versions and persists the decision receipt', async () => {
   const f = fixture(),
     hold = gate(),
     started = gate()
@@ -1533,7 +1534,7 @@ test('item.action locks across both RPCs, rejects obsolete versions and persists
         expectedVersion: 99
       })
     ).sent,
-    false
+    true
   )
   const input = {
     bot: 'CEO',
@@ -1611,7 +1612,7 @@ for (const mode of ['stop', 'deselect'] as const)
     } finally {
       finish.release()
     }
-    assert.equal((await sent).sent, false)
+    assert.equal((await sent).sent, true)
   })
 test('worker RPC errors redact URLs at the bridge boundary', async () => {
   const f = fixture()
@@ -1715,7 +1716,7 @@ test('saving requires a known bot; deleting an unpaired secret returns the curre
   await worker.request('board.load', { refresh: true })
   const board = await worker.request('webhook.save', { hostId: remote, bot: 'CEO', url: '' })
   assert.deepEqual(board.selectedHosts, ['local'])
-  assert.equal(host.data().secrets.actionWebhooks, '{}')
+  assert.equal(host.data().secrets['actionWebhook:rho:CEO'], undefined)
 })
 test('canceling a panel request reaches its active HTTP request', async () => {
   const controller = new AbortController(),
@@ -1748,7 +1749,7 @@ test('canceling a panel request reaches its active HTTP request', async () => {
   } finally {
     finish.release()
   }
-  assert.equal((await pending).sent, false)
+  assert.equal((await pending).sent, true)
 })
 
 test('a capped healthy closed history marks even a one-row response as truncated', async () => {
@@ -1794,7 +1795,7 @@ test('webhook worker failures never expose encoded URLs, bare bearer paths or em
   await poll()
   await worker.request('webhook.save', { bot: 'CEO', hostId: 'local', url: 'https://example.org/private-bearer' })
   const result = await worker.request('item.answer', answer)
-  assert.equal(result.error, 'Webhook connection failed')
+  assert.equal(result.error, 'Could not read the current item')
   assert.ok(!JSON.stringify(worker.logs).includes('private-bearer'))
 })
 
@@ -1802,12 +1803,17 @@ test('a late completion from a deselected host cannot replace a newer action aft
   const f = fixture(),
     start = gate(),
     finish = gate()
+  const newerStarted = gate(),
+    newerFinish = gate()
   let calls = 0
   const { worker, poll } = await harness(f, undefined, {
     request: async () => {
       if (++calls === 1) {
         start.release()
         await finish.promise
+      } else if (calls === 2) {
+        newerStarted.release()
+        await newerFinish.promise
       }
       return new Response(null, { status: 204 })
     }
@@ -1818,9 +1824,532 @@ test('a late completion from a deselected host cannot replace a newer action aft
   await start.promise
   await worker.request('hosts.select', { hostIds: [remote] })
   await worker.request('hosts.select', { hostIds: ['local'] })
-  const current = await worker.request('item.action', { action: 'comment', text: 'hi', number: 14, bot: 'CEO' })
+  const newer = worker.request('item.action', { action: 'comment', text: 'hi', number: 14, bot: 'CEO' })
+  await newerStarted.promise
   finish.release()
-  assert.equal((await previous).sent, false)
+  assert.equal((await previous).sent, true)
+  assert.equal((await worker.request('item.action', { action: 'done', number: 14, bot: 'CEO' })).sent, false)
+  newerFinish.release()
+  const current = await newer
   assert.equal(current.sent, true)
   assert.equal((await worker.request('board.load')).pendingActions?.[0]?.actionId, current.actionId)
+})
+
+test('configured bot secret errors stay visible and block fallback, while blank identities cannot send or delete', async () => {
+  const f = fixture()
+  let failed = false
+  const { worker, poll, host } = await harness(f, (api) => {
+    const get = api.secrets.get
+    api.secrets.get = async (key) => {
+      if (failed) throw Error('private-keyring-error')
+      return get(key)
+    }
+  })
+  await poll()
+  await worker.request('webhook.save', { hostId: 'local', bot: 'CEO', url: 'https://example.org/secret' })
+  failed = true
+  const board = await worker.request('board.load', { refresh: true })
+  assert.equal(board.webhooks?.[0]?.secretError, true)
+  assert.equal(board.webhooks?.[0]?.configured, true)
+  assert.ok(worker.logs.some((line) => String(line).includes('Cannot read webhook settings')))
+  assert.equal((await worker.request('item.answer', answer)).error, 'Cannot read webhook settings')
+  assert.ok(!f.state.calls.some((args) => args[0] === 'orchestration'))
+  for (const [hostId, bot] of [
+    ['local', ' '],
+    ['  ', 'CEO']
+  ]) {
+    assert.equal(
+      (await worker.request('item.action', { hostId, bot: bot!, number: 14, action: 'done' })).error,
+      'Invalid bot identity'
+    )
+    await assert.rejects(worker.request('webhook.save', { hostId: hostId!, bot: bot!, url: '' }))
+  }
+  assert.ok(host.data().secrets['actionWebhook:local:CEO'])
+})
+test('local webhook bypasses the 15 second detail cache and verifies every action against live state', async () => {
+  const f = fixture(),
+    base = f.runner
+  let status = 'needs_you',
+    question = 'q',
+    version = 1,
+    shows = 0
+  const bodies: Record<string, unknown>[] = []
+  f.runner = async (args, ...rest) => {
+    if (args[2] === 'show') {
+      shows++
+      return envelope({ item: { status, version, question: { eventId: question }, owner: { name: 'CEO' } } })
+    }
+    return base(args, ...rest)
+  }
+  const { worker, poll } = await harness(f, undefined, {
+    request: async (_, init) => {
+      bodies.push(JSON.parse(String(init?.body)))
+      return new Response(null, { status: 204 })
+    }
+  })
+  await poll()
+  await worker.request('webhook.save', { hostId: 'local', bot: 'CEO', url: 'https://example.org/test' })
+  await worker.request('item.show', { number: 14 })
+  question = 'new'
+  assert.equal((await worker.request('item.answer', { ...answer, expectedVersion: 1 })).stale, true)
+  assert.equal(shows, 2)
+  assert.equal(bodies.length, 0)
+  for (const action of ['done', 'cancel', 'comment', 'reopen'] as const) {
+    status = action === 'reopen' ? 'planned' : 'done'
+    const input = { number: 14, bot: 'CEO', action, reason: 'r', text: 'c', expectedVersion: 1 }
+    if (action !== 'comment') assert.equal((await worker.request('item.action', input)).stale, true)
+    status = action === 'reopen' || action === 'comment' ? 'done' : 'planned'
+    version++
+    assert.equal((await worker.request('item.action', input)).sent, true)
+    assert.equal(bodies.at(-1)?.expected_version, version)
+  }
+})
+test('closed queries normalize input, isolate identical bot names and discard deselected in-flight history', async () => {
+  const f = fixture(),
+    base = f.runner,
+    start = gate(),
+    finish = gate()
+  let remoteReads = 0,
+    block = true
+  f.runner = async (args, ...rest) => {
+    if (!args.includes('--status')) return base(args, ...rest)
+    const id = argsFor(args, 'environment') ?? 'local'
+    if (id === remote) {
+      remoteReads++
+      if (block) {
+        start.release()
+        await finish.promise
+      }
+    }
+    return envelope({ items: [{ number: 1, status: 'done', lastActivityAt: 1, title: id + ' history' }] })
+  }
+  const { worker, poll } = await harness(f)
+  await poll()
+  assert.equal((await worker.request('items.closed', null)).items[0]?.title, 'local history')
+  for (const input of [{ limit: -1 }, { offset: 1.5 }, { query: 2 }, { hostIds: [true] }])
+    await assert.rejects(worker.request('items.closed', input as never))
+  await worker.request('hosts.select', { hostIds: ['local', remote] })
+  const pending = worker.request('items.closed', {})
+  await start.promise
+  await worker.request('hosts.select', { hostIds: ['local'] })
+  assert.deepEqual(
+    (await pending).items.map((r) => r.hostId),
+    ['local']
+  )
+  finish.release()
+  block = false
+  await worker.request('hosts.select', { hostIds: ['local', remote] })
+  const page = await worker.request('items.closed', {})
+  assert.deepEqual(
+    page.items.map((r) => r.title),
+    ['local history', 'rho history']
+  )
+  assert.equal(remoteReads, 2)
+})
+test('open fast refresh reads the list and confirms a version change', async () => {
+  const f = fixture(),
+    timers = new Map<number, () => void>()
+  const { worker, poll } = await harness(f, undefined, {
+    later: ((cb: () => void, ms: number) => {
+      timers.set(ms, cb)
+      return ms
+    }) as unknown as typeof setTimeout,
+    request: async () => new Response(null, { status: 204 })
+  })
+  await poll()
+  await worker.request('webhook.save', { hostId: 'local', bot: 'CEO', url: 'https://example.org/a' })
+  await worker.request('item.action', { number: 14, bot: 'CEO', action: 'done' })
+  const before = f.state.calls.filter((a) => a[2] === 'list').length
+  f.state.version++
+  timers.get(2000)!()
+  await settle()
+  await settle()
+  assert.ok(f.state.calls.filter((a) => a[2] === 'list').length > before)
+  assert.equal((await worker.request('board.load')).pendingActions?.length, 0)
+})
+test('reopened items return on the fast list read and delayed closed comments settle on a regular poll', async () => {
+  const f = fixture(),
+    base = f.runner,
+    timers = new Map<number, () => void>()
+  let opened = false,
+    version = 2,
+    regular = () => {}
+  f.state.localNumbers = []
+  f.runner = async (args, ...rest) => {
+    if (args[2] === 'show')
+      return envelope({ item: { status: opened ? 'planned' : 'done', owner: { name: 'CEO' }, version } })
+    return base(args, ...rest)
+  }
+  const { worker, poll } = await harness(f, undefined, {
+    interval: ((cb: () => void) => {
+      regular = cb
+      return 42
+    }) as unknown as typeof setInterval,
+    later: ((cb: () => void, ms: number) => {
+      timers.set(ms, cb)
+      return ms
+    }) as unknown as typeof setTimeout,
+    request: async () => new Response(null, { status: 204 })
+  })
+  await poll()
+  await worker.request('webhook.save', { hostId: 'local', bot: 'CEO', url: 'https://example.org/a' })
+  assert.equal((await worker.request('item.action', { number: 14, bot: 'CEO', action: 'reopen' })).sent, true)
+  opened = true
+  f.state.localNumbers = [14]
+  f.state.version = 3
+  timers.get(2000)!()
+  await settle()
+  await settle()
+  assert.equal((await worker.request('board.load')).items[0]?.number, 14)
+  opened = false
+  f.state.localNumbers = []
+  await poll()
+  assert.equal(
+    (await worker.request('item.action', { number: 14, bot: 'CEO', action: 'comment', text: 'c' })).sent,
+    true
+  )
+  for (const ms of [2000, 5000, 10000, 20000]) {
+    timers.get(ms)!()
+    await settle()
+  }
+  assert.equal((await worker.request('board.load')).pendingActions?.length, 1)
+  version++
+  regular()
+  await settle()
+  await settle()
+  assert.equal((await worker.request('board.load')).pendingActions?.length, 0)
+})
+test('successful delivery invalidates cached history, then confirmation and manual refresh invalidate it again', async () => {
+  const f = fixture(),
+    run = f.runner
+  let closedReads = 0
+  f.runner = async (args, ...rest) =>
+    args.includes('--status')
+      ? envelope({ items: [{ title: String(++closedReads), status: 'done', number: 2 }] })
+      : run(args, ...rest)
+  const { worker, poll } = await harness(f, undefined, { request: async () => new Response(null, { status: 204 }) })
+  await poll()
+  const first = () => worker.request('items.closed', {}).then((p) => p.items[0]?.title)
+  assert.equal(await first(), '1')
+  assert.equal(await first(), '1')
+  await worker.request('webhook.save', { hostId: 'local', bot: 'CEO', url: 'https://example.org/a' })
+  await worker.request('item.action', { number: 14, bot: 'CEO', action: 'done' })
+  assert.equal(await first(), '2')
+  f.state.version++
+  await poll()
+  assert.equal(await first(), '3')
+  await worker.request('board.load', { refresh: true })
+  assert.equal(await first(), '4')
+})
+
+test('closed cache keys include the host when both hosts have the same bot', async () => {
+  const f = fixture(),
+    run = f.runner
+  f.runner = async (args, ...rest) =>
+    args.includes('--status')
+      ? envelope({ items: [{ title: argsFor(args, 'environment') ?? 'local', status: 'done', number: 1 }] })
+      : run(args, ...rest)
+  const { worker, poll } = await harness(f)
+  await poll()
+  await worker.request('hosts.select', { hostIds: ['local', remote] })
+  for (const id of ['local', remote])
+    assert.equal((await worker.request('items.closed', { hostIds: [id] })).items[0]?.title, id)
+})
+test('deactivation disposes both subscriptions, cancels pending timers and interrupts closed CLI work', async () => {
+  const f = fixture(),
+    run = f.runner,
+    start = gate(),
+    finish = gate(),
+    subscriptions: string[] = []
+  let signal: AbortSignal | undefined
+  f.runner = async (args, ms, abort) => {
+    if (args.includes('--status')) {
+      signal = abort
+      start.release()
+      await finish.promise
+      return envelope({ items: [] })
+    }
+    return run(args, ms, abort)
+  }
+  const timers: ReturnType<typeof setTimeout>[] = []
+  const { worker, poll, dispose } = await harness(
+    f,
+    (api) => {
+      api.settings.onDidChange = () => ({
+        dispose: () => {
+          subscriptions.push('settings')
+        }
+      })
+      api.events.on = () => ({
+        dispose: () => {
+          subscriptions.push('events')
+        }
+      })
+    },
+    {
+      later: ((cb: () => void, ms: number) => {
+        const timer = setTimeout(cb, ms)
+        timers.push(timer)
+        return timer
+      }) as typeof setTimeout,
+      request: async () => new Response(null, { status: 204 })
+    }
+  )
+  await poll()
+  await worker.request('webhook.save', { hostId: 'local', bot: 'CEO', url: 'https://example.org/a' })
+  await worker.request('item.action', { number: 14, bot: 'CEO', action: 'comment', text: 'note' })
+  const history = worker.request('items.closed', {})
+  await start.promise
+  dispose()
+  try {
+    assert.deepEqual(subscriptions.sort(), ['events', 'settings'])
+    assert.equal(timers.length, 5)
+    assert.ok(timers.every((timer) => (timer as unknown as { _destroyed: boolean })._destroyed))
+    assert.ok(signal?.aborted)
+  } finally {
+    finish.release()
+    timers.forEach(clearTimeout)
+    await history
+  }
+})
+test('confirmed HTTP delivery after cancellation retains its receipt and blocks a duplicate answer', async () => {
+  const controller = new AbortController()
+  let posts = 0
+  const { worker, poll, host } = await harness(
+    fixture(),
+    (api) => {
+      const handle = api.panels.handle
+      api.panels.handle = (...[name, handler]: Parameters<typeof handle>) =>
+        handle(name, (input, ctx) => handler(input, { ...ctx, signal: posts === 0 ? controller.signal : ctx.signal }))
+    },
+    {
+      request: async () => {
+        posts++
+        controller.abort()
+        return new Response(null, { status: 204 })
+      }
+    }
+  )
+  await poll()
+  await worker.request('webhook.save', { hostId: 'local', bot: 'CEO', url: 'https://example.org/a' })
+  assert.equal((await worker.request('item.answer', answer)).sent, true)
+  await settle()
+  assert.equal((host.data().storage.answers as Record<string, { question: string }>)['14']?.question, 'q')
+  assert.equal((await worker.request('board.load')).pendingActions?.length, 1)
+  assert.equal((await worker.request('item.answer', answer)).sent, false)
+  assert.equal(posts, 1)
+})
+test('canceled HTTP without confirmation reports unknown delivery and secret preflight cancellation releases its lock', async () => {
+  let controller = new AbortController(),
+    block = false
+  const started = gate(),
+    finish = gate()
+  const { worker, poll } = await harness(
+    fixture(),
+    (api) => {
+      const handle = api.panels.handle,
+        get = api.secrets.get
+      api.panels.handle = (...[name, handler]: Parameters<typeof handle>) =>
+        handle(name, (input, ctx) => handler(input, { ...ctx, signal: controller.signal }))
+      api.secrets.get = async (k) => {
+        if (block) {
+          started.release()
+          await finish.promise
+        }
+        return get(k)
+      }
+    },
+    {
+      request: async () => {
+        controller.abort()
+        throw Error('secret')
+      }
+    }
+  )
+  await poll()
+  await worker.request('webhook.save', { hostId: 'local', bot: 'CEO', url: 'https://example.org/a' })
+  block = true
+  const send = () => worker.request('item.action', { number: 14, bot: 'CEO', action: 'done' })
+  const waiting = send()
+  await started.promise
+  controller.abort()
+  assert.equal((await waiting).error, 'Action canceled')
+  controller = new AbortController()
+  block = false
+  finish.release()
+  const unknown = await send()
+  assert.equal(unknown.outcome, 'unknown')
+  assert.match(unknown.error!, /Check the bot chat/)
+})
+test('action error classification masks unexpected transport messages and supplies an empty local error fallback', async () => {
+  const f = fixture(),
+    run = f.runner
+  let empty = false
+  f.runner = async (args, ...rest) => {
+    if (empty && args[2] === 'show') throw Error('')
+    return run(args, ...rest)
+  }
+  const { worker, poll } = await harness(f, undefined, {
+    request: async () =>
+      ({
+        get body() {
+          throw Error('bearer-path https%3A%2F%2Fhidden')
+        }
+      }) as unknown as Response
+  })
+  await poll()
+  empty = true
+  assert.equal((await worker.request('item.answer', answer)).error, 'Could not read the current item')
+  empty = false
+  await worker.request('webhook.save', { hostId: 'local', bot: 'CEO', url: 'https://example.org/secret' })
+  const result = await worker.request('item.action', { bot: 'CEO', number: 14, action: 'done' })
+  assert.equal(result.error, 'Webhook connection failed')
+})
+
+test('the same compact board preserves a trailing decision, registrations, pending actions and controls', async () => {
+  const f = fixture(),
+    run = f.runner
+  f.runner = async (args, ...rest) => {
+    if (args[2] !== 'list') return run(args, ...rest)
+    const start = Number(argsFor(args, 'cursor') ?? 0)
+    const items = Array.from({ length: start ? 10 : 100 }, (_, i) => ({
+      number: start + i + 1,
+      title: '한'.repeat(900),
+      status: start + i === 109 ? 'needs_you' : 'planned',
+      workers: Array.from({ length: 8 }, (_, n) => ({ id: String(n), state: 'running', title: '워커' }))
+    }))
+    return envelope({ items, nextCursor: start ? null : '100' })
+  }
+  const { worker, poll } = await harness(f, undefined, { request: async () => new Response(null, { status: 204 }) })
+  await poll()
+  await worker.request('webhook.save', { hostId: 'local', bot: 'CEO', url: 'https://example.org/a' })
+  const setup = await worker.request('webhook.setupCommand', { hostId: 'local', bot: 'CEO' })
+  assert.match(setup.setupCommand, /body.host_id/)
+  await worker.request('item.action', { bot: 'CEO', number: 14, action: 'done' })
+  const board = await worker.request('board.load')
+  const post = worker.posts.filter((p) => p.event === 'board.changed').at(-1)?.payload as Board
+  assert.deepEqual(board.items, post.items)
+  assert.equal(board.truncated, true)
+  assert.equal(board.items[0]?.number, 110)
+  assert.equal(board.counts?.open, 110)
+  assert.deepEqual(board.selectedHosts, ['local'])
+  assert.ok(board.hosts.length)
+  assert.equal(board.webhooks?.[0]?.configured, true)
+  assert.ok(!JSON.stringify(board.webhooks).includes('automations create'))
+  assert.equal(board.pendingActions?.length, 1)
+  assert.equal(board.pollIntervalSec, 30)
+  for (const msg of [board, post]) assert.ok(Buffer.byteLength(JSON.stringify(msg)) <= 240 * 1024)
+  const row = board.items[0]!
+  assert.equal(bridgeBoard({ ...board, items: [{ ...row, title: '큰'.repeat(1000000) }] }).items[0]?.number, row.number)
+  const compact = bridgeClosed({
+    items: [{ ...row, status: 'done', uid: 'x'.repeat(2000000) }],
+    total: 1,
+    hasMore: false,
+    truncated: false
+  })
+  assert.equal(compact.items.length, 1)
+  assert.equal(compact.hasMore, false)
+})
+
+test('preflight and history deadlines interrupt stalled CLI calls within their separate budgets', async () => {
+  const f = fixture(),
+    run = f.runner,
+    timeout = AbortSignal.timeout
+  const showStarted = gate(),
+    historyStarted = gate(),
+    release = gate()
+  const actionDeadline = new AbortController(),
+    historyDeadline = new AbortController()
+  let showSignal: AbortSignal | undefined, historySignal: AbortSignal | undefined
+  f.runner = async (args, ms, signal) => {
+    if (args[2] === 'show') {
+      showSignal = signal
+      showStarted.release()
+      await release.promise
+    }
+    if (args.includes('--status')) {
+      historySignal = signal
+      historyStarted.release()
+      await release.promise
+    }
+    return run(args, ms, signal)
+  }
+  const { worker, poll } = await harness(f)
+  await poll()
+  await worker.request('webhook.save', { hostId: 'local', bot: 'CEO', url: 'https://example.org/a' })
+  AbortSignal.timeout = (ms: number) =>
+    ms === 52000 ? actionDeadline.signal : ms === 12000 ? historyDeadline.signal : timeout(ms)
+  try {
+    const action = worker.request('item.action', { bot: 'CEO', number: 14, action: 'done' })
+    await showStarted.promise
+    actionDeadline.abort(new DOMException('deadline', 'TimeoutError'))
+    assert.ok(showSignal?.aborted)
+    assert.equal((await action).error, 'Webhook timed out')
+    const history = worker.request('items.closed', null)
+    await historyStarted.promise
+    historyDeadline.abort()
+    assert.ok(historySignal?.aborted)
+    assert.equal((await history).truncated, true)
+  } finally {
+    release.release()
+    AbortSignal.timeout = timeout
+  }
+})
+test('confirmed local handoff survives cancellation and closed local items retain the original explanation', async () => {
+  const f = fixture(),
+    run = f.runner,
+    controller = new AbortController()
+  let closed = true
+  f.runner = async (args, ...rest) => {
+    if (closed && args[2] === 'show') return envelope({ item: { status: 'done', owner: { name: 'CEO' } } })
+    const result = await run(args, ...rest)
+    if (args[0] === 'orchestration') controller.abort()
+    return result
+  }
+  const { worker, poll } = await harness(f, (api) => {
+    const handle = api.panels.handle
+    api.panels.handle = (...[name, handler]: Parameters<typeof handle>) =>
+      handle(name, (input, ctx) => handler(input, { ...ctx, signal: controller.signal }))
+  })
+  await poll()
+  assert.equal((await worker.request('item.answer', answer)).error, 'This item no longer needs your answer')
+  closed = false
+  assert.equal((await worker.request('item.answer', answer)).sent, true)
+  await settle()
+  assert.equal((await worker.request('board.load')).pendingActions?.length, 1)
+})
+test('a delayed confirmed answer cannot replace a newer confirmed question receipt', async () => {
+  const f = fixture(),
+    run = f.runner,
+    start = gate(),
+    finish = gate()
+  let question = 'q',
+    calls = 0
+  f.runner = async (args, ...rest) =>
+    args[2] === 'show'
+      ? envelope({ item: { version: 2, status: 'needs_you', owner: { name: 'CEO' }, question: { eventId: question } } })
+      : run(args, ...rest)
+  const { worker, poll, host } = await harness(f, undefined, {
+    request: async () => {
+      if (++calls === 1) {
+        start.release()
+        await finish.promise
+      }
+      return new Response(null, { status: 204 })
+    }
+  })
+  await poll()
+  await worker.request('webhook.save', { hostId: 'local', bot: 'CEO', url: 'https://example.org/a' })
+  const old = worker.request('item.answer', answer)
+  await start.promise
+  await worker.request('hosts.select', { hostIds: [remote] })
+  await worker.request('hosts.select', { hostIds: ['local'] })
+  question = 'new'
+  const send = () => worker.request('item.answer', { ...answer, expectedQuestionEventId: 'new' })
+  assert.equal((await send()).sent, true)
+  finish.release()
+  assert.equal((await old).sent, true)
+  await settle()
+  assert.equal((host.data().storage.answers as Record<string, { question: string }>)['14']?.question, 'new')
+  assert.equal((await send()).sent, false)
 })

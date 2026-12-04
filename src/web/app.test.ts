@@ -1,7 +1,7 @@
 import { test, assert } from 'orca/testing'
 import { JSDOM } from 'jsdom'
 import { render, html, useEffect } from '../vendor/preact.mjs'
-import { App } from './app'
+import { App, requestPanelAction } from './app'
 import { item } from '../test-fixtures'
 import { localeLanguage, detectLanguage, setLanguage, t } from '../i18n'
 import { STYLES } from './style'
@@ -29,6 +29,7 @@ test('refresh invalidates folded details and replaces an expanded free question 
   const dom = new JSDOM('<body><main id="root"></main></body>')
   const root = dom.window.document.querySelector<HTMLElement>('#root')!
   const board: Board = {
+    truncated: true,
     items: [item({ hostId: 'rho', number: 14, questionId: 'q' })],
     hosts: [{ id: 'rho', name: 'Rho', reachable: true, readBots: ['Cofounder'] }],
     selectedHosts: ['rho'],
@@ -69,6 +70,7 @@ test('refresh invalidates folded details and replaces an expanded free question 
   try {
     render(html`<${App} />`, root)
     await until(() => !!root.querySelector('button.item'))
+    assert.ok(root.textContent?.includes(t().truncatedBoard))
     click('button.item')
     await until(() => !!root.textContent?.includes('Original comment'))
     assert.equal(root.querySelectorAll('.fresh').length, 0)
@@ -1130,4 +1132,25 @@ test('a configured remote bot accepts a panel answer and retains its remote host
       assert.equal(sent('item.answer')[0]?.hostId, REMOTE)
     }
   )
+})
+
+test('both action requests allow 60 seconds for preflight and delivery', async () => {
+  const timeouts: number[] = []
+  Object.assign(globalThis, {
+    orca: {
+      plugin: {
+        request: async (_name: string, _input: unknown, options: { timeoutMs: number }) => {
+          timeouts.push(options.timeoutMs)
+          return { sent: true }
+        }
+      }
+    }
+  })
+  try {
+    await requestPanelAction('item.action', { bot: 'CEO', number: 1, action: 'done' })
+    await requestPanelAction('item.answer', { number: 1, answers: [] })
+    assert.deepEqual(timeouts, [60000, 60000])
+  } finally {
+    Reflect.deleteProperty(globalThis, 'orca')
+  }
 })
