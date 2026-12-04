@@ -3,6 +3,8 @@ import type { Board, ItemDetail, ItemPreview } from '../protocol'
 import { DAY, NOW, item } from '../test-fixtures'
 import {
   buildView,
+  detailText,
+  validDetails,
   compressTimeline,
   highlight,
   kpiTiles,
@@ -12,6 +14,7 @@ import {
   pruneStaleDetails,
   readFoldSettings,
   searchNeedle,
+  searchText,
   workerChips
 } from './view'
 
@@ -82,7 +85,13 @@ test('runs of status moves and of one side’s events fold into one line, newest
 test('a search matches title, description, bot and host, case-insensitively, and marks each match', () => {
   const rows = [
     item({ number: 1, title: 'Release train', bot: 'CEO' }),
-    item({ number: 2, title: 'Other', preview: { ...preview, description: 'mentions RELEASE notes' } }),
+    item({
+      number: 2,
+      title: 'Other',
+      version: 4,
+      questionId: 'q1',
+      preview: { ...preview, description: 'mentions RELEASE notes' }
+    }),
     item({ number: 3, title: 'Third', hostId: 'rho', hostName: 'Rho box' })
   ]
   const many = { ...board, items: rows, hosts: [...board.hosts, { id: 'rho', name: 'Rho box', reachable: true }] }
@@ -198,4 +207,44 @@ test('worker chips put running workers first in a stable order, and pending acti
   assert.equal(pendingOf({ pendingActions: [action] }, row), action)
   assert.equal(pendingOf({ pendingActions: [action] }, { ...row, bot: 'Other' }), null)
   assert.equal(pendingOf({}, row), null)
+})
+
+test('a preview its row can no longer vouch for is dropped from the cache and from the search, a read detail is kept', () => {
+  const shown = previewDetail(board, row)! as ItemDetail
+  const details = { [row.key]: { status: 'preview', detail: shown } }
+  assert.equal(validDetails(details, board), details)
+  const failed = { ...board, failures: [{ hostId: 'local', bot: 'Cofounder', reason: 'x' }] }
+  assert.deepEqual(validDetails(details, failed), {})
+  assert.deepEqual(validDetails(details, { ...board, hosts: [{ id: 'local', name: 'SRP', reachable: false }] }), {})
+  assert.deepEqual(validDetails(details, { ...board, items: [{ ...row, preview: undefined }] }), {})
+  const ready = { [row.key]: { status: 'ready', detail: { ...shown, history: [] } } }
+  assert.equal(validDetails(ready, failed), ready)
+  assert.ok(searchText(row, 'SRP', board).includes('ship it'))
+  assert.ok(!searchText(row, 'SRP', failed).includes('ship it'))
+  assert.ok(!searchText(row, 'SRP').includes('ship it'))
+})
+
+test('a detail already read is searched by its body, even for a row that carried no preview', () => {
+  const plain = item({ number: 5, title: 'Plain', questionId: 'q5' })
+  const body = detailText({
+    description: 'The quarterly ROADMAP',
+    explanation: 'Why now',
+    decisions: [{ question: 'Pick?', replies: [{ label: 'Option Z', recommended: false }] }]
+  })
+  const keys = (read?: Record<string, string>) =>
+    buildView({ ...board, items: [plain] }, { bot: null, open: [], uncapped: [], query: 'roadmap', read }, NOW)
+      .groups.flatMap((g) => g.rows)
+      .map((r) => r.key)
+  assert.deepEqual(keys(), [])
+  assert.deepEqual(keys({ [plain.key]: body }), [plain.key])
+  assert.ok(body.includes('Option Z'))
+})
+
+test('closed today counts what closed today, not what was only touched today', () => {
+  const tile = (items: { lastActivityAt?: number; closedAt?: number }[]) =>
+    kpiTiles(board, { items, complete: true }, NOW).find((t) => t.key === 'closedToday')!.count
+  assert.equal(tile([{ lastActivityAt: NOW, closedAt: NOW - DAY }]), 0)
+  assert.equal(tile([{ lastActivityAt: NOW, closedAt: NOW }]), 1)
+  // an Orca that leaves the closing time out falls back to the last activity
+  assert.equal(tile([{ lastActivityAt: NOW }]), 1)
 })

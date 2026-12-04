@@ -5,6 +5,7 @@ import type { OrcaWorkerApi } from 'orca/worker'
 import activate, { loadHost, waitingOnYou } from './worker'
 import { CommandError } from './server/exec'
 import { hostPoller, serialQueue } from './server/polling'
+import { closedQuery } from './server/closed'
 import { item } from './test-fixtures'
 import { isUnread, buildView, seedSeen, readSeen } from './web/view'
 import type { Board } from './protocol'
@@ -1374,6 +1375,7 @@ test('closed history stays separate while counts, worker links and the interval 
                   status: 'done',
                   closeNote: 'shipped',
                   lastActivityAt: 42,
+                  closedAt: 40,
                   lastEventId: 'e42'
                 }
               ]
@@ -1414,6 +1416,7 @@ test('closed history stays separate while counts, worker links and the interval 
   const page = await worker.request('items.closed', {})
   assert.equal(page.items[0]?.closeNote, 'shipped')
   assert.equal(page.items[0]?.lastActivityAt, 42)
+  assert.equal(page.items[0]?.closedAt, 40)
   assert.equal(board.items.length, 2)
   assert.equal(board.items[0]?.decisions?.length, 2)
   assert.deepEqual(board.items[1]?.workers, [{ id: 'worker-id', title: 'Review', state: 'working' }])
@@ -2529,4 +2532,11 @@ test('a board over its post budget drops row previews, those that need you last,
   assert.ok(!heavy.truncated)
   assert.equal(heavy.items.length, 30)
   assert.equal(heavy.items.filter((row) => row.preview).length, 0)
+})
+
+test('a closed search past the byte budget is refused by the worker too, counted in UTF-8 bytes', () => {
+  assert.equal(closedQuery({ query: 'a'.repeat(512) }).query?.length, 512)
+  // 171 Hangul syllables are 513 bytes: fewer characters than the budget, more bytes
+  assert.throws(() => closedQuery({ query: '가'.repeat(171) }))
+  assert.equal(closedQuery({ query: '가'.repeat(170) }).query?.length, 170)
 })

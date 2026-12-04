@@ -10,6 +10,7 @@ import {
   needsYou,
   toBotItem,
   previewOf,
+  parseInboxItem,
   PREVIEW_BYTES
 } from './items'
 import { DAY, NOW, inLanguage, item } from './test-fixtures'
@@ -342,4 +343,29 @@ test('a row with neither description nor question, or too large, keeps no previe
     question: { eventId: 'q', text: 'Go?', decisions: [] }
   } as never)
   assert.deepEqual(lone?.decisions, [{ question: 'Go?', replies: [] }])
+})
+
+test('a malformed question costs the row its preview only, never the bot its list', () => {
+  const raw = {
+    number: 7,
+    status: 'needs_you',
+    title: 'Broken decisions',
+    version: 2,
+    uid: 'u7',
+    owner: { name: 'CEO' },
+    description: 'Body',
+    question: { eventId: 'q7', text: 'Go?', decisions: [null, { question: 'Go?', replies: [null] }] }
+  }
+  assert.equal(previewOf('CEO', raw as never), null)
+  const row = toBotItem('CEO', raw as never, NOW)!
+  assert.equal(row.number, 7)
+  assert.equal(row.preview, undefined)
+})
+
+test('a closed row keeps when it was closed, apart from its last activity', () => {
+  const raw = { number: 8, status: 'done', title: 'Shipped', lastActivityAt: NOW, closedAt: NOW - DAY }
+  const row = parseInboxItem('CEO', raw as never, NOW, 'local', 'SRP')!
+  assert.equal(row.closedAt, NOW - DAY)
+  assert.equal(row.lastActivityAt, NOW)
+  assert.equal('closedAt' in parseInboxItem('CEO', { ...raw, closedAt: 'x' } as never, NOW, 'local', 'SRP')!, false)
 })
