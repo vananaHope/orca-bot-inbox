@@ -54,7 +54,30 @@ const enDate = (at: number, options: Intl.DateTimeFormatOptions) => new Date(at)
 const enShortDate = (at: number) => enDate(at, { month: 'short', day: 'numeric' })
 
 const en = {
+  activityCounts: (n: number, a: number, partial: string) =>
+    `${n}${partial} ${n === 1 ? 'needs' : 'need'} you · ${a}${partial} active`,
   locale: 'en-US',
+  shellHint: 'In Windows PowerShell 5.1 or cmd, open PowerShell 7 (pwsh) or Git Bash.',
+  invalidClosedQuery: 'Invalid closed item filters',
+  truncatedBoard: 'Some items are hidden because the board reached its display limit.',
+  webhook: {
+    detail: 'Could not read the current item',
+    uncertain: 'Delivery outcome is unknown. Check the bot chat before retrying.',
+    url: 'Invalid webhook URL',
+    identity: 'Invalid bot identity',
+    read: 'Cannot read webhook settings',
+    save: 'Cannot save webhook settings',
+    state: 'Action unavailable for this status',
+    version: 'Item version changed',
+    text: 'Invalid or missing action text',
+    unknown: 'Unknown bot or item',
+    unavailable: 'Webhook unavailable',
+    network: 'Webhook connection failed',
+    timeout: 'Webhook timed out',
+    aborted: 'Action canceled',
+    conflict: 'Webhook conflict',
+    http: (status: number) => `Webhook HTTP error ${status}`
+  },
   botsLabel: 'Bots',
   status: {
     needs_you: 'Needs you',
@@ -177,6 +200,7 @@ const en = {
     itemOn: (host: string) => `On ${host}`,
     itemOnRemote: (host: string) => `On ${host}, read-only here`,
     readOnly: 'Read-only',
+    webhookDelivery: 'Send to this bot’s action webhook',
     deliveryOnly:
       'Sent as a chat message only. Official owner approval (push, PR, merge) goes through Open chat or the Orca item.',
     botTitle: (bot: string, needsYou: number, open: number) =>
@@ -286,7 +310,29 @@ const frToken = (token: string, at: number) =>
   /\p{L}/u.test(token) && !FRENCH_MONTH.test(token) ? frShortDate(at) : token
 
 const fr: Strings = {
+  activityCounts: (n, a, p) => `À traiter ${n}${p} · En cours ${a}${p}`,
   locale: 'fr-FR',
+  shellHint: 'Depuis Windows PowerShell 5.1 ou cmd, ouvrez PowerShell 7 (pwsh) ou Git Bash.',
+  invalidClosedQuery: 'Filtres de cartes fermées invalides',
+  truncatedBoard: 'Certaines cartes sont masquées car le tableau a atteint sa limite d’affichage.',
+  webhook: {
+    detail: 'Lecture de la carte impossible',
+    uncertain: 'La réception de l’envoi est incertaine. Vérifiez le chat du bot avant de réessayer.',
+    url: 'URL de webhook invalide',
+    identity: 'Identité du bot invalide',
+    read: 'Lecture du webhook impossible',
+    save: 'Enregistrement du webhook impossible',
+    state: 'Action indisponible dans cet état',
+    version: 'La version a changé',
+    text: 'Texte manquant ou incorrect',
+    unknown: 'Bot ou carte introuvable',
+    unavailable: 'Webhook indisponible',
+    network: 'Connexion au webhook impossible',
+    timeout: 'Délai du webhook dépassé',
+    aborted: 'Action annulée',
+    conflict: 'Conflit du webhook',
+    http: (status: number) => `Erreur HTTP du webhook ${status}`
+  },
   botsLabel: 'Bots',
   status: {
     needs_you: 'Besoin de toi',
@@ -408,6 +454,7 @@ const fr: Strings = {
     itemOn: (host) => `Sur ${host}`,
     itemOnRemote: (host) => `Sur ${host}, en lecture seule ici`,
     readOnly: 'Lecture seule',
+    webhookDelivery: 'Envoyer au webhook d’action de ce bot',
     deliveryOnly:
       'Simple message dans le chat. Pour une approbation officielle (push, PR, merge), ouvrez le chat ou la carte dans Orca.',
     botTitle: (bot, needsYou, open) => `${bot} : ${needsYou ? `${needsYou} à traiter, ` : ''}${open} ouvertes`,
@@ -506,7 +553,29 @@ const koDate = (at: number, options: Intl.DateTimeFormatOptions) => new Date(at)
 const koShortDate = (at: number) => koDate(at, { month: 'long', day: 'numeric' })
 const koDay = (at: number) => koDate(at, { month: 'long', day: 'numeric', weekday: 'short' })
 const ko: Strings = {
+  activityCounts: (n, a, p) => `답변 필요 ${n}${p} · 진행 중 ${a}${p}`,
   locale: 'ko-KR',
+  shellHint: 'Windows PowerShell 5.1이나 cmd에서는 PowerShell 7(pwsh) 또는 Git Bash를 여세요.',
+  invalidClosedQuery: '닫힌 항목 검색 조건이 올바르지 않습니다',
+  truncatedBoard: '보드 표시 한도에 도달해 일부 항목을 생략했습니다.',
+  webhook: {
+    detail: '항목의 최신 상세 정보를 읽을 수 없습니다',
+    uncertain: '전송의 도착 여부를 확인할 수 없습니다. 재시도 전 봇 채팅을 확인하세요.',
+    url: 'Webhook URL이 올바르지 않습니다',
+    identity: '봇 식별자가 올바르지 않습니다',
+    read: 'Webhook 설정을 읽을 수 없습니다',
+    save: 'Webhook 설정을 저장할 수 없습니다',
+    state: '현재 상태에서는 실행할 수 없습니다',
+    version: '항목 버전이 변경되었습니다',
+    text: '액션 내용을 확인하세요',
+    unknown: '봇 또는 항목을 찾을 수 없습니다',
+    unavailable: 'Webhook이 설정되지 않았습니다',
+    network: 'Webhook 연결에 실패했습니다',
+    timeout: 'Webhook 응답 시간이 초과되었습니다',
+    aborted: '요청이 취소되었습니다',
+    conflict: 'Webhook 충돌이 발생했습니다',
+    http: (status: number) => `Webhook HTTP 오류 ${status}`
+  },
   botsLabel: '봇',
   status: {
     needs_you: '답변 필요',
@@ -614,6 +683,7 @@ const ko: Strings = {
     itemOn: (h) => `${h} 항목`,
     itemOnRemote: (h) => `${h} 항목 · 읽기 전용`,
     readOnly: '읽기 전용',
+    webhookDelivery: '이 봇의 액션 Webhook으로 전송',
     deliveryOnly: '봇에게 채팅 메시지로 전달합니다. 푸시, PR, 병합 등 소유자 승인은 채팅이나 Orca 항목에서 진행하세요.',
     botTitle: (b, n, o) => `${b} · 답변 필요 ${n}개 · 열린 항목 ${o}개`,
     botLabel: (b, n) => `${b} · 답변 필요 ${n}개`,

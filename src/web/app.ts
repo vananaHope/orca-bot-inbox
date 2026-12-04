@@ -30,6 +30,13 @@ import {
   type HostChip
 } from './view'
 
+export function requestPanelAction<K extends 'item.answer' | 'item.action'>(
+  name: K,
+  input: import('orca/host').PluginRequestInput<K>
+) {
+  return orca.plugin.request(name, input, { timeoutMs: 60_000 })
+}
+
 const REFRESH_EVERY_MS = 3 * 60_000
 const SEEN_KEY = 'seen'
 /** How long a reply sent from a row can still be taken back. */
@@ -487,7 +494,7 @@ function Detail({
   const replyOf = (index: number) => (typed[index]?.trim() ? typed[index]!.trim() : (picked[index] ?? ''))
   // the panel delivers a handoff for the displayed question; Orca's own chat stays one press away
   const deliveredPending = item.status === 'needs_you' && item.answeredAt !== null
-  const remote = item.hostId !== 'local'
+  const remote = item.hostId !== 'local' && !item.webhookConfigured
   const canAnswer =
     decisions.length > 0 && item.status === 'needs_you' && detailFresh && sending !== 'sent' && !deliveredPending
   const ready = canAnswer && decisions.every((_, index) => replyOf(index))
@@ -497,12 +504,13 @@ function Detail({
     busy.current = true
     onDelivery('sending')
     try {
-      const answer = await orca.plugin.request('item.answer', {
+      const answer = await requestPanelAction('item.answer', {
         number: item.number,
         hostId: item.hostId,
         answers: decisions.map((decision, index) => ({
           question: plainText(decision.question),
-          reply: replyOf(index)
+          reply: replyOf(index),
+          ...(!typed[index]?.trim() && { selectedOption: picked[index] })
         })),
         expectedVersion: state.detail.version,
         expectedQuestionEventId: state.detail.questionEventId
@@ -513,7 +521,11 @@ function Detail({
         return
       }
       if (answer.sent) onDelivery('sent')
-      else onDelivery({ error: answer.error ?? answer.reason ?? strings.notSent })
+      else
+        onDelivery({
+          error:
+            answer.outcome === 'unknown' ? t().webhook.uncertain : (answer.error ?? answer.reason ?? strings.notSent)
+        })
     } catch (failure) {
       onDelivery({ error: failure instanceof Error ? failure.message : String(failure) })
     } finally {
@@ -532,7 +544,9 @@ function Detail({
           >
             <span class="truncate">${sending === 'sending' ? strings.sending : strings.send(single)}</span>
           </button>
-          <p class="note muted delivery-only">${strings.deliveryOnly}</p>
+          <p class="note muted delivery-only">
+            ${item.webhookConfigured ? strings.webhookDelivery : strings.deliveryOnly}
+          </p>
         </div>`
       : null
   const copy = decisions
@@ -782,7 +796,7 @@ function Row({
   const lead = [...item.prs].sort((a, b) => prSummary(a).rank - prSummary(b).rank)[0]
   const leadSummary = lead ? prSummary(lead) : null
   const strings = t().panel
-  const remote = item.hostId !== 'local'
+  const remote = item.hostId !== 'local' && !item.webhookConfigured
   const quickReply = triage && !remote ? item.quickReply : null
   const chatLabel = strings.openChatOf(hostName ? strings.onHost(item.bot, hostName) : item.bot)
   const line =
@@ -802,7 +816,7 @@ function Row({
       title=${`${item.number} ${item.title}${hostName ? `\n${strings.onHost(item.bot, hostName)}` : ''}${ask ? `\n${ask}` : ''}`}
       onClick=${onToggle}
     >
-      <${Avatar} name=${item.bot} src=${avatar} size=${28} remote=${remote} />
+      <${Avatar} name=${item.bot} src=${avatar} size=${28} remote=${item.hostId !== 'local'} />
       <span class="text">
         <span class=${`title ${expanded ? '' : 'clamp1'}`}
           >${fresh ? html`<span class="fresh" title=${strings.newSince}><span class="visually-hidden">${strings.newPrefix}</span></span>` : null}<span
@@ -900,8 +914,8 @@ function Row({
                               ? html`<button
                                   class="icon-button small send"
                                   onClick=${onQuick}
-                                  data-tip=${strings.replyTip(quickReply.label, item.bot)}
-                                  aria-label=${strings.replyLabel(quickReply.label, item.bot)}
+                                  data-tip=${item.webhookConfigured ? strings.webhookDelivery + ' · ' + quickReply.label : strings.replyTip(quickReply.label, item.bot)}
+                                  aria-label=${item.webhookConfigured ? strings.send(quickReply.label) : strings.replyLabel(quickReply.label, item.bot)}
                                 >
                                   <${Icon} name="check" size=${14} />
                                 </button>`
@@ -1150,7 +1164,7 @@ export function App() {
     const key = replyKey(item)
     const delivery = displayDelivery(quick[key])
     if (
-      item.hostId !== 'local' ||
+      (item.hostId !== 'local' && !item.webhookConfigured) ||
       item.status !== 'needs_you' ||
       !item.quickReply ||
       item.answeredAt !== null ||
@@ -1177,10 +1191,12 @@ export function App() {
     delete timers.current[key]
     setQuick((all) => ({ ...all, [key]: 'sending' }))
     try {
-      const answer = await orca.plugin.request('item.answer', {
+      const answer = await requestPanelAction('item.answer', {
         number: item.number,
         hostId: item.hostId,
-        answers: [{ question: item.quickReply!.question, reply: item.quickReply!.label }],
+        answers: [
+          { question: item.quickReply!.question, reply: item.quickReply!.label, selectedOption: item.quickReply!.label }
+        ],
         expectedVersion: item.version,
         expectedQuestionEventId: item.questionId ?? ''
       })
@@ -1188,7 +1204,8 @@ export function App() {
         recordDelivery(item, 'sent')
         say(t().panel.quickSent(item.quickReply!.label, item.bot, item.number))
       } else {
-        const message = answer.error ?? answer.reason ?? t().panel.notSent
+        const message =
+          answer.outcome === 'unknown' ? t().webhook.uncertain : (answer.error ?? answer.reason ?? t().panel.notSent)
         recordDelivery(item, { error: message })
         say(message)
         if (answer.stale) {
@@ -1462,7 +1479,7 @@ export function App() {
       else if (
         key === 'Enter' &&
         onRow &&
-        item.hostId === 'local' &&
+        (item.hostId === 'local' || item.webhookConfigured) &&
         !event.repeat &&
         picked === item.key &&
         open !== item.key &&
@@ -1571,6 +1588,8 @@ export function App() {
       onToggle=${(id: string) => void pickHost(id)}
     />
     ${hostError ? html`<div class="notice danger" role="alert"><strong>${strings.hostsFailed}</strong>${hostError}</div>` : null}
+    ${board.webhookIndexError ? html`<div class="notice" role="status">${t().webhook.read}</div>` : null}
+    ${board.truncated ? html`<div class="notice" role="status">${t().truncatedBoard}</div>` : null}
     <${BotStrip} bots=${view.bots} current=${view.bot} onPick=${setBot} />
     ${
       board.failures.length || discoveryError

@@ -1,6 +1,66 @@
 // The panel <-> worker contract, declared once: src/panel.tsx and src/worker.ts both read it.
 export type ItemStatus = 'needs_you' | 'in_progress' | 'waiting' | 'planned'
 
+export type ActionKind = 'answer_decision' | 'comment' | 'done' | 'cancel' | 'reopen'
+export type ActionInput = {
+  hostId?: string
+  bot: string
+  number: number
+  action: ActionKind
+  expectedVersion?: string | number | null
+  expectedQuestionEventId?: string | null
+  decisionQuestion?: string
+  selectedOption?: string
+  replyText?: string
+  note?: string
+  reason?: string
+  text?: string
+}
+export type PendingAction = {
+  hostId: string
+  bot: string
+  itemNumber: number
+  actionId: string
+  action: ActionKind
+  summary: string
+  sentAt: number
+  baseVersion: string | number | null
+  baseLastEventId: string | null
+  timedOut: boolean
+}
+export type ClosedItem = Omit<BotItem, 'status'> & { status: 'done' | 'canceled' }
+export type InboxItem = BotItem | ClosedItem
+export type ClosedItemSummary = Pick<
+  ClosedItem,
+  | 'hostId'
+  | 'hostName'
+  | 'bot'
+  | 'number'
+  | 'title'
+  | 'status'
+  | 'uid'
+  | 'closeNote'
+  | 'lastActivityAt'
+  | 'version'
+  | 'webhookConfigured'
+>
+export type ClosedQuery = { hostIds?: string[]; query?: string; offset?: number; limit?: number }
+export type ClosedPage = { items: ClosedItemSummary[]; total: number; hasMore: boolean; truncated: boolean }
+export type WebhookInfo = {
+  hostId: string
+  bot: string
+  configured: boolean
+  preview: string | null
+  secretError: boolean
+  isRemote: boolean
+}
+export type WebhookSetup = {
+  shellHint: string
+  supportedShells: string[]
+  setupCommandPwsh: string
+  setupCommand: string
+  isRemote: boolean
+}
 export type HostInfo = {
   id: string
   name: string
@@ -9,12 +69,21 @@ export type HostInfo = {
   /** Bots that returned an item list, including empty lists and lists capped at 500 items. */
   readBots?: string[]
 }
-/** Only the local host accepts panel answers. Remote items are read-only and open in the bot home. */
+/** A host scopes item identity and determines which bot home opens. */
 export type ItemIdentity = { hostId: string; hostName: string; key: string }
 
 /** One open item of one bot, reduced to what the item itself already shows. */
 export type BotItem = ItemIdentity & {
   version?: string | number
+  uid?: string | null
+  webhookConfigured?: boolean
+  workers?: { id: string; title: string | null; state: string | null }[]
+  runningWorkerCount?: number
+  lastActivityAt?: number
+  waitNote?: string | null
+  closeNote?: string | null
+  lastEventId?: string | null
+  decisions?: ItemDetail['decisions']
   bot: string
   number: number
   status: ItemStatus
@@ -79,6 +148,13 @@ export type ItemDetail = ItemIdentity & {
 }
 
 export type Board = {
+  truncated?: boolean
+  closedCountsComplete?: boolean
+  counts?: Record<'needsYou' | 'inProgress' | 'waiting' | 'planned' | 'done' | 'canceled' | 'open', number>
+  pendingActions?: PendingAction[]
+  webhookIndexError?: boolean
+  webhooks?: WebhookInfo[]
+  pollIntervalSec?: number
   hosts: HostInfo[]
   discoveryError?: string
   selectedHosts: string[]
@@ -94,6 +170,13 @@ export type Board = {
 
 declare module 'orca' {
   interface PluginRequests {
+    'webhook.setupCommand': { input: { hostId: string; bot: string }; output: WebhookSetup }
+    'items.closed': { input: ClosedQuery | null | undefined; output: ClosedPage }
+    'webhook.save': { input: { hostId: string; bot: string; url: string }; output: Board }
+    'item.action': {
+      input: ActionInput
+      output: { sent: boolean; actionId?: string; stale?: boolean; error?: string; outcome?: 'unknown' }
+    }
     /** Save the host selection and return a freshly polled board. */
     'hosts.select': { input: { hostIds: string[] }; output: Board }
     'board.load': { input: { refresh?: boolean } | undefined; output: Board }
@@ -110,13 +193,13 @@ declare module 'orca' {
     }
     /** Unfolds one item in every open panel: what a command or `orca plugin dev request` uses to show it. */
     'item.focus': { input: FocusRequest; output: { posted: boolean } }
-    /** Sends the person's answers into the chat that owns the item, once the item still waits on them. */
+    /** Delivers verified answers by bot webhook or local chat handoff. */
     'item.answer': {
       input: {
         hostId?: string
         number: number
-        answers: { question: string; reply: string }[]
-        expectedVersion?: string | number
+        answers: { question: string; reply: string; selectedOption?: string }[]
+        expectedVersion?: string | number | null
         expectedQuestionEventId?: string | null
       }
       output: {
@@ -125,6 +208,7 @@ declare module 'orca' {
         reason?: string
         error?: string
         question?: string
+        outcome?: 'unknown'
         deliveryOnly?: boolean
       }
     }

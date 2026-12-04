@@ -68,13 +68,24 @@
         "enum": [
           "auto",
           "en",
-          "fr"
+          "fr",
+          "ko"
         ],
         "enumLabels": [
           "Auto (system language)",
           "English",
-          "Français"
+          "Français",
+          "한국어"
         ]
+      },
+      {
+        "key": "pollIntervalSec",
+        "title": "Polling interval (seconds)",
+        "description": "Refresh every 5–300 seconds. Actualisation toutes les 5 à 300 secondes. 5~300초마다 새로 고칩니다.",
+        "type": "integer",
+        "default": 30,
+        "minimum": 5,
+        "maximum": 300
       }
     ]
   },
@@ -93,6 +104,9 @@
     },
     {
       "kind": "settings:own"
+    },
+    {
+      "kind": "secrets:own"
     }
   ]
 }

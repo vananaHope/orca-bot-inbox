@@ -1,5 +1,6 @@
 import type { OrcaWorkerApi } from 'orca/worker'
 import type { Board, HostInfo } from '../protocol.ts'
+import { redactUrls } from './redact.ts'
 import { t } from '../i18n.ts'
 
 type HostRead = Pick<Board, 'items' | 'avatars' | 'failures'> & Pick<HostInfo, 'readBots'>
@@ -57,7 +58,7 @@ export function hostPoller(
         discoveryError = undefined
       })
       .catch((error) => {
-        discoveryError = t().discoveryFailed(error instanceof Error ? error.message : String(error))
+        discoveryError = t().discoveryFailed(redactUrls(error))
       })
       .finally(() => {
         discovering = undefined
@@ -133,7 +134,7 @@ export function hostPoller(
       } catch (failure) {
         if (version !== generation) return
         const previous = snapshots.get(host.id)
-        const error = failure instanceof Error ? failure.message : String(failure)
+        const error = redactUrls(failure)
         snapshot = {
           items: host.id === 'local' ? (previous?.items ?? []) : [],
           avatars: previous?.avatars ?? {},
@@ -142,7 +143,7 @@ export function hostPoller(
           failures: [{ hostId: host.id, bot: host.name, wholeHost: true, reason: error }]
         }
         snapshots.set(host.id, snapshot)
-        if (host.id === 'local' && selected.length === 1 && !previous?.at) throw failure
+        if (host.id === 'local' && selected.length === 1 && !previous?.at) throw new Error(error)
       }
       if (version !== generation) return
       loadedAt = Date.now()
@@ -216,5 +217,5 @@ export function hostPoller(
     const snapshot = snapshots.get(id)
     return snapshot && !snapshot.failures.length ? snapshot.at : 0
   }
-  return { refresh, select, resolve, emit, completeAt, board, matchesSelection }
+  return { ready: initialized, refresh, select, resolve, emit, completeAt, board, matchesSelection }
 }
