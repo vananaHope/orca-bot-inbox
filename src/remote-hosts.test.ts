@@ -2498,3 +2498,35 @@ test('an unreadable legacy webhook key shows on the board while chat answers sta
   locked = false
   assert.ok(!(await poll()).webhookLegacyError)
 })
+test('a board over its post budget drops row previews, those that need you last, before any row', () => {
+  const preview = (n: number) => ({
+    version: 1,
+    questionEventId: 'q' + n,
+    description: 'd'.repeat(10_000),
+    decisions: [],
+    moreDecisions: 0,
+    explanation: null
+  })
+  const rows = Array.from({ length: 30 }, (_, n) =>
+    item({ number: n + 1, status: n < 5 ? 'needs_you' : 'planned', version: 1, preview: preview(n) })
+  )
+  const board: Board = {
+    items: rows,
+    hosts: [{ id: 'local', name: 'local', reachable: true }],
+    selectedHosts: ['local'],
+    failures: [],
+    loadedAt: 1,
+    avatars: {},
+    snoozedHere: []
+  }
+  const lean = bridgeBoard(board)
+  assert.ok(!lean.truncated)
+  assert.equal(lean.items.length, 30)
+  assert.equal(lean.items.filter((row) => row.preview).length, 5)
+  assert.ok(lean.items.filter((row) => row.preview).every((row) => row.status === 'needs_you'))
+  assert.ok(measureBridgePayload(lean).bytes <= 240 * 1024)
+  const heavy = bridgeBoard({ ...board, items: rows.map((row) => ({ ...row, status: 'needs_you' as const })) })
+  assert.ok(!heavy.truncated)
+  assert.equal(heavy.items.length, 30)
+  assert.equal(heavy.items.filter((row) => row.preview).length, 0)
+})

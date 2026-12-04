@@ -1,7 +1,7 @@
 // One item's full content, from `orca bot item show --json`, shaped for the detail view: the
 // decision first (questions and replies), the text that explains it, then the description and an
 // activity log that does not repeat what is already above it.
-import type { ItemDetail } from './protocol'
+import type { HistoryKind, ItemDetail } from './protocol'
 import { t } from './i18n.ts'
 
 /** Lists in the detail view stop at five, as the owner's reading style asks. */
@@ -75,6 +75,8 @@ function eventText(event: RawEvent): string | null {
   }
 }
 
+const KINDS: Record<string, HistoryKind> = { commented: 'comment', status: 'status', made: 'made', edited: 'edited' }
+
 const sameText = (a: string, b: string) => a.replace(/\s+/g, ' ').trim() === b.replace(/\s+/g, ' ').trim()
 
 export function toItemDetail(raw: RawShow): Omit<ItemDetail, 'key' | 'hostId' | 'hostName'> {
@@ -127,7 +129,8 @@ export function toItemDetail(raw: RawShow): Omit<ItemDetail, 'key' | 'hostId' | 
             {
               at: event.at as number,
               who: event.actor?.kind === 'owner' ? ('owner' as const) : ('bot' as const),
-              text: said
+              text: said,
+              kind: KINDS[String(event.kind)]!
             }
           ]
         : []

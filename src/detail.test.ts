@@ -57,10 +57,10 @@ test('the decision comes first: every question with its replies, the recommended
 
 test('the history skips what is already shown above and status changes that change nothing', () => {
   assert.deepEqual(toItemDetail(raw).history, [
-    { at: 4, who: 'owner', text: 'Oui, vas-y' },
-    { at: 4, who: 'owner', text: 'Passée en En cours après ta réponse' },
-    { at: 2, who: 'bot', text: 'Première analyse.' },
-    { at: 1, who: 'bot', text: 'Carte créée' }
+    { at: 4, who: 'owner', text: 'Oui, vas-y', kind: 'comment' },
+    { at: 4, who: 'owner', text: 'Passée en En cours après ta réponse', kind: 'status' },
+    { at: 2, who: 'bot', text: 'Première analyse.', kind: 'comment' },
+    { at: 1, who: 'bot', text: 'Carte créée', kind: 'made' }
   ])
 })
 
@@ -87,7 +87,7 @@ test("without a question, the bot's latest comment explains the item and leaves 
   })
   assert.deepEqual(detail.decisions, [])
   assert.equal(detail.explanation, 'Dernier mot, avec un [lien](http://x).')
-  assert.deepEqual(detail.history, [{ at: 1, who: 'bot', text: 'Ancien' }])
+  assert.deepEqual(detail.history, [{ at: 1, who: 'bot', text: 'Ancien', kind: 'comment' }])
 })
 
 test('more than five questions keep five and count the rest; a question with no decision is the ask', () => {

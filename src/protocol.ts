@@ -84,6 +84,8 @@ export type BotItem = ItemIdentity & {
   closeNote?: string | null
   lastEventId?: string | null
   decisions?: ItemDetail['decisions']
+  /** What the list already says of the detail, for an item with a description or a question. */
+  preview?: ItemPreview
   bot: string
   number: number
   status: ItemStatus
@@ -144,7 +146,25 @@ export type ItemDetail = ItemIdentity & {
   /** The item's description, Markdown as the bot wrote it. */
   description: string | null
   /** The activity, newest first, without what the explanation already shows. */
-  history: { at: number; who: 'owner' | 'bot'; text: string }[]
+  history: { at: number; who: 'owner' | 'bot'; text: string; kind?: HistoryKind }[]
+}
+
+/** What an activity entry records: a timeline folds runs of status moves and of one actor's events. */
+export type HistoryKind = 'status' | 'comment' | 'made' | 'edited'
+
+/**
+ * The part of an item's detail `orca bot item list` already returns, carried on the row so the
+ * detail shows without waiting on `item.show`. Display only: `item.show` always follows, and an
+ * answer is still checked against the item as read right before sending.
+ */
+export type ItemPreview = {
+  version: string | number
+  questionEventId: string
+  description: string | null
+  decisions: ItemDetail['decisions']
+  moreDecisions: number
+  /** The question's own prose; a comment that may explain it more only comes with `item.show`. */
+  explanation: string | null
 }
 
 export type Board = {

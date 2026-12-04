@@ -8,9 +8,12 @@ import {
   shorten,
   groupItems,
   needsYou,
-  toBotItem
+  toBotItem,
+  previewOf,
+  PREVIEW_BYTES
 } from './items'
 import { DAY, NOW, inLanguage, item } from './test-fixtures'
+import { toItemDetail } from './detail'
 
 test('groups come in a fixed order: needs you, in progress, waiting, planned', () => {
   const groups = groupItems([
@@ -284,4 +287,59 @@ test('the Language setting wins over the machine, and auto or anything else foll
   assert.equal(resolveLanguage('en'), 'en')
   assert.equal(resolveLanguage('auto'), detectLanguage())
   assert.equal(resolveLanguage(undefined), detectLanguage())
+})
+
+const listed = {
+  number: 7,
+  status: 'needs_you',
+  title: 'Release',
+  version: 3,
+  uid: 'u7',
+  owner: { name: 'CEO' },
+  description: 'Ship **v2** this week.',
+  question: {
+    eventId: 'q7',
+    text: 'Which channel?\n\n1. Which channel?',
+    decisions: [{ question: 'Which channel?', replies: [{ label: 'Stable', recommended: true }, { label: 'Beta' }] }]
+  }
+}
+
+test('a list row carries the detail item.show would give for its description and question', () => {
+  const row = toBotItem('CEO', listed, NOW)!
+  const shown = toItemDetail({ item: listed, events: [] })
+  assert.deepEqual(row.preview, {
+    version: 3,
+    questionEventId: 'q7',
+    description: shown.description,
+    decisions: shown.decisions,
+    moreDecisions: shown.moreDecisions,
+    explanation: shown.explanation
+  })
+  assert.equal(row.preview!.decisions[0]!.replies[0]!.recommended, true)
+})
+
+test('a row an older Orca lists without the detail fields keeps no preview', () => {
+  const without = (patch: Record<string, unknown>) => previewOf('CEO', { ...listed, ...patch } as never)
+  const { description: _, ...noDescription } = listed
+  assert.equal(previewOf('CEO', noDescription as never), null)
+  assert.equal(without({ version: undefined }), null)
+  assert.equal(without({ uid: undefined }), null)
+  assert.equal(without({ owner: undefined }), null)
+  assert.equal(without({ owner: { name: 'Other' } }), null)
+  assert.equal(without({ question: { text: 'x', decisions: [] } }), null)
+  assert.equal(without({ question: { eventId: 'q', decisions: [] } }), null)
+  assert.equal(without({ question: { eventId: 'q', text: 'x' } }), null)
+  assert.notEqual(without({ question: null }), null)
+})
+
+test('a row with neither description nor question, or too large, keeps no preview; a closed row never has one', () => {
+  assert.equal(previewOf('CEO', { ...listed, description: null, question: null } as never), null)
+  assert.equal(previewOf('CEO', { ...listed, description: 'x'.repeat(PREVIEW_BYTES) } as never), null)
+  assert.equal(toBotItem('CEO', { ...listed, status: 'done' }, NOW), null)
+  const lone = previewOf('CEO', {
+    ...listed,
+    description: null,
+    question: { eventId: 'q', text: 'Go?', decisions: [] }
+  } as never)
+  assert.deepEqual(lone?.decisions, [{ question: 'Go?', replies: [] }])
 })

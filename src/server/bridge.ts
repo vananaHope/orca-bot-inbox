@@ -49,9 +49,13 @@ function prefix<T>(rows: T[], accept: (rows: T[]) => boolean) {
 export function isBoard(value: unknown): value is Board {
   return !!value && typeof value === 'object' && 'selectedHosts' in value && 'items' in value && 'loadedAt' in value
 }
+/** A row without its detail preview: the panel then reads the detail with `item.show`, as before. */
+function withoutPreview({ preview: _, ...row }: BotItem): BotItem {
+  return row
+}
 function compactItem(row: BotItem): BotItem {
   return {
-    ...row,
+    ...withoutPreview(row),
     hostName: row.hostName.slice(0, 240),
     uid: row.uid && row.uid.length > 1024 ? null : row.uid,
     chatId: row.chatId && row.chatId.length > 1024 ? null : row.chatId,
@@ -86,6 +90,11 @@ export function bridgeBoard(board: Board, bytes = POST_BYTES): Board {
   if (fits(board, bytes)) return board
   const plain = { ...board, avatars: {} }
   if (fits(plain, bytes)) return plain
+  // Previews go before any row does, those of what needs you last: dropping one loses no item.
+  const lean = { ...plain, items: board.items.map((row) => (row.status === 'needs_you' ? row : withoutPreview(row))) }
+  if (fits(lean, bytes)) return lean
+  const bare = { ...plain, items: board.items.map(withoutPreview) }
+  if (fits(bare, bytes)) return bare
   const out: Board = {
     ...board,
     truncated: true,
