@@ -400,7 +400,7 @@ test('the host and chat-first strings exist in both languages, the French ones i
   await inLanguage('en', () => {
     english = texts()
     assert.match(t().panel.deliveryOnly, /push, PR, merge.*Open chat or the Orca item/)
-    assert.match(t().remoteReadOnly, /read-only.*Open chat/)
+    assert.match(t().remoteReadOnly, /Copy & Open chat/)
   })
   assert.ok([...french, ...english].every((text) => text.trim().length > 0))
   // only the bot and host pair reads the same in both
@@ -415,5 +415,5 @@ test('the host and chat-first strings exist in both languages, the French ones i
     )
   )
   assert.match(t().panel.deliveryOnly, /push, PR, merge.*ouvrez le chat/)
-  assert.match(t().remoteReadOnly, /lecture seule.*Ouvrez le chat/)
+  assert.match(t().remoteReadOnly, /Copier et ouvrir le chat/)
 })

@@ -257,6 +257,10 @@ kbd { font: 10px ui-monospace, SFMono-Regular, Menlo, monospace; padding: 0 4px;
 .pr:hover { background: var(--muted); }
 .pr:focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; }
 .pr .muted { font-size: 11px; }
+.copy-chat { max-width: 100%; padding: 5px 10px; border: 1px solid var(--input); border-radius: 6px; background: none; color: var(--fg); font: inherit; cursor: pointer; }
+.copy-chat, .note, .sent, .reply { overflow-wrap: anywhere; }
+.send-answer { min-height: 28px; height: auto; }
+.send-answer .truncate { white-space: normal; overflow-wrap: anywhere; }
 /* the narrowest sidebar: the detail gives up its indent before its words */
 @media (max-width: 340px) {
   .detail { padding-left: 10px; }

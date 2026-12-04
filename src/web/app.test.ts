@@ -3,7 +3,7 @@ import { JSDOM } from 'jsdom'
 import { render, html, useEffect } from '../vendor/preact.mjs'
 import { App } from './app'
 import { item } from '../test-fixtures'
-import { setLanguage, t } from '../i18n'
+import { localeLanguage, detectLanguage, setLanguage, t } from '../i18n'
 import { STYLES } from './style'
 import type { Board, BotItem, ItemDetail } from '../protocol'
 
@@ -571,7 +571,8 @@ for (const [kind, fields] of REMOTE_QUESTIONS)
         assert.match(detail.querySelector('.open-chat')!.textContent!, /Open chat/)
         assert.equal(detail.querySelector('.remote-note')!.textContent, t().remoteReadOnly)
         assert.equal(detail.querySelector('.read-only')!.textContent, 'Read-only')
-        assert.equal(detail.querySelector('input, .reply, .send-answer, .delivery-only'), null)
+        assert.equal(detail.querySelector('.send-answer, .delivery-only'), null)
+        if (fields.decisions?.length === 0) assert.equal(detail.querySelector('input.own'), null)
         assert.ok(!detail.textContent!.includes(t().panel.freeAnswer))
         const asked = detail.querySelector('.ask-block, .explanation')!
         assert.ok(detail.querySelector('.open-chat')!.compareDocumentPosition(asked) & FOLLOWING)
@@ -785,6 +786,10 @@ test('long host names wrap or end in an ellipsis instead of widening a narrow si
       for (const selector of ['.hosts', '.bots', '.actions', '.who']) assert.equal(css(selector).flexWrap, 'wrap')
       const cut = ['.host .truncate', '.bot-host', '.item .host-badge', '.who .host-badge', '.open-chat .truncate']
       for (const selector of cut) assert.equal(css(selector).textOverflow, 'ellipsis', selector)
+      root.querySelector<HTMLButtonElement>('.reply')!.click()
+      await until(() => !!root.querySelector('.copy-chat'))
+      assert.equal(css('.copy-chat').maxWidth, '100%')
+      assert.equal(css('.copy-chat').overflowWrap, 'anywhere')
       assert.equal(css('.remote-note').overflowWrap, 'anywhere')
       assert.equal(css('li.expanded .item .title').overflowWrap, 'anywhere')
       assert.match(root.querySelector('.open-chat')!.textContent!, /Ouvrir le chat/)
@@ -792,4 +797,313 @@ test('long host names wrap or end in an ellipsis instead of widening a narrow si
       assert.equal(root.querySelector('.read-only')!.textContent, 'Lecture seule')
     }
   )
+})
+
+for (const local of [true, false]) {
+  for (const mode of ['choice', 'typed', 'fallback', 'denied']) {
+    test(`copy and open ${local ? 'local' : 'remote'} chat with ${mode}`, async () => {
+      const of = local ? mine() : theirs()
+      const other = local ? theirs() : mine()
+      setLanguage('ko')
+      await withPanel(
+        boardOf([of, other]),
+        {
+          'item.show': ({ hostId }: { hostId: string }) => detailOf(hostId === of.hostId ? of : other),
+          'chat.open': () => ({ opened: true })
+        },
+        async ({ root, window, click, sent }) => {
+          let copied = ''
+          Object.defineProperty(window.navigator, 'language', { value: 'ko-KR', configurable: true })
+          assert.equal(detectLanguage(), 'ko')
+          Object.defineProperty(window.navigator, 'language', { value: 'ko' })
+          assert.equal(detectLanguage(), 'ko')
+          Object.defineProperty(window.navigator, 'clipboard', {
+            value: {
+              writeText: async (text: string) => {
+                if (mode === 'denied' || mode === 'fallback') throw new Error('denied')
+                copied = text
+              }
+            }
+          })
+          window.document.execCommand = () => {
+            copied = window.document.querySelector('textarea')!.value
+            return mode === 'fallback'
+          }
+          click(`button.item[data-number="${of.key}"]`)
+          await until(() => !!root.querySelector('.reply'))
+          assert.equal(root.querySelector('.copy-chat'), null)
+          if (mode === 'choice') click('.reply')
+          else {
+            const input = root.querySelector<HTMLInputElement>('input.own')!
+            input.value = '확인했습니다'
+            input.dispatchEvent(new window.Event('input', { bubbles: true }))
+          }
+          await until(() => root.querySelector('.copy-chat')?.textContent === '복사하고 채팅 열기')
+          click('.copy-chat')
+          await until(() => !!root.querySelector('.detail .note[role="status"]'))
+          assert.equal(copied, mode === 'choice' ? 'Yes' : '확인했습니다')
+          assert.equal(sent('chat.open')[0]?.hostId, of.hostId)
+          assert.equal(
+            root.querySelector('.detail .note[role="status"]')?.textContent,
+            mode === 'denied'
+              ? '답변을 복사하지 못했습니다. 채팅을 열었습니다.'
+              : '답변을 복사했습니다. 채팅을 열었습니다. 답변을 붙여넣어 보내세요.'
+          )
+          click(`button.item[data-number="${other.key}"]`)
+          await until(() => !!root.querySelector(`#item-${other.key.replace(':', '\\:')} .detail`))
+          assert.equal(root.querySelector('.detail .note[role="status"]'), null)
+          assert.equal(sent('item.answer').length, 0)
+        }
+      )
+    })
+  }
+}
+test('a failed send unlocks the draft and a successful retry marks the row until its version changes', async () => {
+  const of = mine({ version: 1 })
+  let finish!: (value: { sent: boolean; error?: string }) => void
+  await withPanel(
+    boardOf([of]),
+    {
+      'item.show': () => detailOf(of, { version: of.version }),
+      'item.answer': () =>
+        new Promise((resolve) => {
+          finish = resolve
+        })
+    },
+    async ({ root, click, sent, window, post, settle }) => {
+      click('button.item')
+      await until(() => !!root.querySelector('input.own'))
+      const input = root.querySelector<HTMLInputElement>('input.own')!
+      input.value = 'Later'
+      input.dispatchEvent(new window.Event('input', { bubbles: true }))
+      await until(() => !root.querySelector<HTMLButtonElement>('.send-answer')!.disabled)
+      click('.send-answer')
+      await until(() => root.querySelector('.send-answer')?.textContent?.trim() === 'Sending…')
+      click('.send-answer')
+      assert.equal(sent('item.answer').length, 1)
+      assert.equal(sent('item.answer')[0]!.expectedVersion, 1)
+      post(boardOf([{ ...of, version: 2 }]))
+      await settle()
+      assert.equal(root.querySelector('.send-answer')?.textContent?.trim(), 'Sending…')
+      click('button.item')
+      await until(() => !root.querySelector('.detail'))
+      finish({ sent: false, error: 'timeout' })
+      await until(() => !!root.querySelector('.quickbar .send'))
+      click('button.item')
+      await until(() => root.querySelector('.detail [role="alert"]')?.textContent === 'timeout')
+      assert.equal(root.querySelector<HTMLInputElement>('input.own')!.value, 'Later')
+      click('.send-answer')
+      await until(() => sent('item.answer').length === 2)
+      finish({ sent: true })
+      await until(() => !!root.querySelector('button.item .delivery-state') && !!root.querySelector('.detail .sent'))
+      of.version = 3
+      post(boardOf([{ ...of }]))
+      await until(() => !!root.querySelector('input.own'))
+      assert.equal(root.querySelector('.delivery-state'), null)
+      assert.equal(root.querySelector<HTMLInputElement>('input.own')!.value, '')
+    }
+  )
+})
+test('all locales expose exactly the same translation keys', () => {
+  function keys(value: object): string[] {
+    return Object.entries(value)
+      .flatMap(([k, v]) => (typeof v === 'object' ? keys(v).map((child) => k + '.' + child) : [k]))
+      .sort()
+  }
+  setLanguage('en')
+  const expected = keys(t())
+  try {
+    for (const locale of ['fr', 'ko'] as const) {
+      setLanguage(locale)
+      assert.deepEqual(keys(t()), expected)
+    }
+  } finally {
+    setLanguage('en')
+  }
+})
+
+test('language detection uses the primary language subtag', () => {
+  for (const locale of ['ko', 'KO-kr', 'ko_KR']) assert.equal(localeLanguage(locale), 'ko')
+  for (const locale of ['fr', 'fr-CA', 'FR_CA']) assert.equal(localeLanguage(locale), 'fr')
+  for (const locale of ['kok', 'kok-IN', 'frr', 'en-US']) assert.equal(localeLanguage(locale), 'en')
+})
+
+test('a newer detail can be answered immediately, and later version updates preserve selection, draft and focus', async () => {
+  const of = mine({ version: 1 })
+  let finish!: () => void,
+    shows = 0
+  await withPanel(
+    boardOf([of]),
+    {
+      'item.show': async () => {
+        if (++shows > 1)
+          await new Promise<void>((resolve) => {
+            finish = resolve
+          })
+        return detailOf(of, { version: shows === 1 ? 2 : 3 })
+      },
+      'item.answer': () => ({ sent: false, error: 'declined' })
+    },
+    async ({ root, click, post, window, sent, settle }) => {
+      click('button.item')
+      await until(() => !!root.querySelector('.reply'))
+      click('.reply')
+      await until(() => !!root.querySelector('.copy-chat'))
+      click('.send-answer')
+      await until(() => !!root.querySelector('.detail [role="alert"]'))
+      assert.equal(sent('item.answer')[0]!.expectedVersion, 2)
+      const input = root.querySelector<HTMLInputElement>('.own')!
+      input.focus()
+      input.value = 'my draft'
+      input.dispatchEvent(new window.Event('input', { bubbles: true }))
+      post(boardOf([{ ...of, version: 3 }]))
+      await until(() => shows === 2)
+      assert.equal(window.document.activeElement, input)
+      assert.equal(input.value, 'my draft')
+      assert.equal(root.querySelector<HTMLButtonElement>('.send-answer')!.disabled, false)
+      finish()
+      await settle()
+      assert.equal(window.document.activeElement, input)
+      input.value = ''
+      input.dispatchEvent(new window.Event('input', { bubbles: true }))
+      await until(() => root.querySelector('.reply')?.getAttribute('aria-pressed') === 'true')
+      click('.send-answer')
+      await until(() => sent('item.answer').length === 2)
+      assert.equal(sent('item.answer')[1]!.expectedVersion, 3)
+    }
+  )
+})
+
+test('a remote draft survives unavailable and deselected hosts, then expires after confirmed removal', async () => {
+  const of = theirs()
+  await withPanel(boardOf([of]), { 'item.show': () => detailOf(of) }, async ({ root, click, window, post, settle }) => {
+    click('button.item')
+    await until(() => !!root.querySelector('.own'))
+    for (const [index, board] of [
+      boardOf([], { hosts: [localHost, { ...remoteHost, reachable: false }] }),
+      boardOf([], { selectedHosts: ['local'] }),
+      boardOf([], { failures: [{ hostId: REMOTE, bot: of.bot, reason: 'offline' }] }),
+      boardOf([])
+    ].entries()) {
+      const input = root.querySelector<HTMLInputElement>('.own')!
+      input.value = 'keep this'
+      input.dispatchEvent(new window.Event('input', { bubbles: true }))
+      await settle()
+      post(board)
+      await settle()
+      post(boardOf([of]))
+      await until(() => !!root.querySelector('.own'))
+      assert.equal(root.querySelector<HTMLInputElement>('.own')!.value, index === 3 ? '' : 'keep this')
+    }
+  })
+})
+
+test('an error can be retried from the row with Enter, survives a version bump, and a replaced question cancels with feedback', async () => {
+  const of = mine({ version: 1 })
+  await withPanel(
+    boardOf([of]),
+    { 'item.show': () => detailOf(of, { version: 1 }), 'item.answer': () => ({ sent: false, error: 'try again' }) },
+    async ({ root, click, window, press, post, sent, settle }) => {
+      click('button.item')
+      await until(() => !!root.querySelector('.reply'))
+      click('.reply')
+      await until(() => !root.querySelector<HTMLButtonElement>('.send-answer')!.disabled)
+      click('.send-answer')
+      await until(() => !!root.querySelector('.detail .error'))
+      click('button.item')
+      await until(() => !!root.querySelector('.quickbar .send'))
+      press(window.document.body, 'j')
+      await until(() => !!root.querySelector('li.selected'))
+      press(rowOf(root, '1'), 'Enter')
+      await until(() => !!root.querySelector('.undo'))
+      post(boardOf([{ ...of, version: 2 }]))
+      await settle()
+      assert.ok(root.querySelector('.undo'))
+      await new Promise((resolve) => setTimeout(resolve, 4050))
+      assert.equal(sent('item.answer').length, 2)
+      assert.equal(sent('item.answer')[1]!.expectedVersion, 1)
+      click('.quickbar .send')
+      await until(() => !!root.querySelector('.undo'))
+      post(boardOf([{ ...of, questionId: 'next' }]))
+      await until(() => root.querySelector('.announce')?.textContent === t().panel.quickCanceled)
+      assert.equal(root.querySelector('.undo'), null)
+      post(boardOf([of]))
+      await settle()
+      assert.equal(root.querySelector('.row-note.error, .undo'), null)
+      click('button.item')
+      await until(() => !!root.querySelector('.reply'))
+      assert.equal(root.querySelector('.reply')!.getAttribute('aria-pressed'), 'false')
+    }
+  )
+})
+
+test('plain chat skips clipboard and copy/open outcomes survive a version bump during chat.open', async () => {
+  const of = mine({ version: 1 })
+  let finish!: (result: { opened: boolean; reason?: string }) => void
+  let writes = 0
+  await withPanel(
+    boardOf([of]),
+    {
+      'item.show': () => detailOf(of, { version: 1 }),
+      'chat.open': () =>
+        new Promise((resolve) => {
+          finish = resolve
+        })
+    },
+    async ({ root, click, window, sent, post, settle }) => {
+      Object.defineProperty(window.navigator, 'clipboard', {
+        value: {
+          writeText: async () => {
+            writes++
+            throw new Error('denied')
+          }
+        }
+      })
+      window.document.execCommand = () => {
+        writes++
+        return false
+      }
+      click('button.item')
+      await until(() => !!root.querySelector('.reply'))
+      click('.detail .open-chat')
+      await until(() => sent('chat.open').length === 1)
+      finish({ opened: true })
+      await settle()
+      assert.equal(writes, 0)
+      click('.reply')
+      await until(() => !!root.querySelector('.copy-chat'))
+      click('.copy-chat')
+      await until(() => sent('chat.open').length === 2)
+      post(boardOf([{ ...of, version: 2 }]))
+      await settle()
+      finish({ opened: false, reason: 'chat offline' })
+      await until(
+        () => root.querySelector('.detail .note.error')?.textContent === t().panel.copyFailed + ' chat offline'
+      )
+      assert.equal(writes, 2)
+    }
+  )
+})
+
+test('a status change cancels a pending reply and forgets the previous draft', async () => {
+  const of = mine()
+  await withPanel(boardOf([of]), { 'item.show': () => detailOf(of) }, async ({ root, click, post, settle, sent }) => {
+    click('button.item')
+    await until(() => !!root.querySelector('.reply'))
+    click('.reply')
+    await until(() => !!root.querySelector('.copy-chat'))
+    click('button.item')
+    await until(() => !!root.querySelector('.quickbar .send'))
+    click('.quickbar .send')
+    await until(() => !!root.querySelector('.undo'))
+    post(boardOf([{ ...of, status: 'in_progress' }]))
+    await until(() => root.querySelector('.announce')?.textContent === t().panel.quickCanceled)
+    post(boardOf([of]))
+    await settle()
+    assert.equal(root.querySelector('.undo'), null)
+    click('button.item')
+    await until(() => !!root.querySelector('.reply'))
+    assert.equal(root.querySelector('.reply')!.getAttribute('aria-pressed'), 'false')
+    assert.equal(sent('item.answer').length, 0)
+  })
 })

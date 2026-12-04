@@ -182,9 +182,27 @@ async function readItems(host: HostInfo, runner: Runner, avatars: Avatars, expir
   }
 }
 
-export async function showItem(runner: Runner, number: number, host = LOCAL): Promise<ItemDetail> {
-  const detail = toItemDetail(await cli(runner, showArgs(host, number), host))
-  return { ...detail, hostId: host.id, hostName: host.name, key: itemKey(host.id, number) }
+type ShowResult = Parameters<typeof toItemDetail>[0] & {
+  item?: { status?: unknown; version?: unknown; title?: unknown; owner?: { name?: unknown } }
+}
+
+export async function showItem(
+  runner: Runner,
+  number: number,
+  host = LOCAL,
+  remember?: (raw: ShowResult) => void
+): Promise<ItemDetail> {
+  const raw = await cli<ShowResult>(runner, showArgs(host, number), host)
+  const detail = toItemDetail(raw)
+  remember?.(raw)
+  const version = raw.item?.version
+  return {
+    ...detail,
+    ...(typeof version === 'string' || typeof version === 'number' ? { version } : {}),
+    hostId: host.id,
+    hostName: host.name,
+    key: itemKey(host.id, number)
+  }
 }
 
 /** One question of the item and the reply the person chose or wrote for it. */
@@ -212,7 +230,7 @@ export type AnswerResult = {
  * Sends the person's answer into the chat that owns the item via `orca orchestration send --type handoff`:
  * Orca's CLI has no owner-answer write command, so this delivers a wake message to the bot while the
  * item stays honestly in `needs_you` until Orca itself records an update.
- * The item is read again first, and sending is refused if the open question changed since the panel drew it.
+ * A matching recent local detail can satisfy the preflight. A changed question always prevents delivery.
  */
 export async function answerItem(
   runner: Runner,
@@ -220,15 +238,14 @@ export async function answerItem(
   answers: readonly Answer[],
   alreadyAnswered: string | null = null,
   expectedQuestionEventId?: string | null,
-  env: NodeJS.ProcessEnv = process.env
+  env: NodeJS.ProcessEnv = process.env,
+  cached?: ShowResult
 ): Promise<AnswerResult> {
   const given = answers
     .map((answer) => ({ question: clean(answer.question), reply: clean(answer.reply).slice(0, MAX_REPLY) }))
     .filter((answer) => answer.reply)
   if (!given.length) return { sent: false, reason: t().pickAnAnswer, error: t().pickAnAnswer }
-  const { item } = await cli<{
-    item?: { status?: unknown; title?: unknown; owner?: { name?: unknown }; question?: { eventId?: unknown } | null }
-  }>(runner, showArgs(LOCAL, number))
+  const { item } = cached ?? (await cli<ShowResult>(runner, showArgs(LOCAL, number)))
   const bot = item?.owner?.name
   if (item?.status !== 'needs_you' || typeof bot !== 'string')
     return { sent: false, reason: t().noLongerNeedsYou, error: t().noLongerNeedsYou }
@@ -431,12 +448,12 @@ export function attentionLine(
   const partial = missing ? '+' : ''
   if (!waiting.length)
     return {
-      text: `Bots 0${partial}`,
+      text: `${t().botsLabel} 0${partial}`,
       tone: 'neutral',
       tooltip: missing ? t().tooltipIncomplete(missing) : t().tooltipNothing()
     }
   return {
-    text: `Bots ${waiting.length}${partial}`,
+    text: `${t().botsLabel} ${waiting.length}${partial}`,
     tone: 'warning',
     tooltip: t().tooltipWaiting(t().needYou(waiting.length), bots > 1 ? t().acrossBots(bots) : '', missing)
   }
@@ -444,7 +461,7 @@ export function attentionLine(
 
 /** The status bar item when no read succeeds: it says so instead of keeping a count it cannot vouch for. */
 export const failedLine = (reason: string) => ({
-  text: 'Bots !',
+  text: `${t().botsLabel} !`,
   tone: 'neutral' as const,
   tooltip: t().tooltipFailed(reason)
 })
@@ -502,6 +519,7 @@ const POLL_MS = 45_000
 /** An agent's status moves in bursts: one read once the burst settles. */
 const SETTLE_MS = 3_000
 const FRESH_MS = 15_000
+const FRESH_DETAIL_MS = 15_000
 const SNOOZES_KEY = 'snoozes'
 const ANSWERS_KEY = 'answers'
 const STATUS_ITEM = 'needs-you'
@@ -511,6 +529,26 @@ export default function activate(
   { runner = orcaCli, avatars = botAvatars, interval = setInterval, later = setTimeout } = {}
 ) {
   let latest: Board | null = null
+  const snapshots = new Map<string, { raw: ShowResult; fetchedAt: number }>()
+  const detailRequests = new Map<string, symbol>()
+  function clearDetails() {
+    snapshots.clear()
+    detailRequests.clear()
+  }
+  const snapshotKey = (row: BotItem) => JSON.stringify([row.hostId, row.bot, row.number])
+  function matches(raw: ShowResult, row: BotItem) {
+    const item = raw.item
+    return (
+      row.hostId === 'local' &&
+      row.status === 'needs_you' &&
+      item?.status === row.status &&
+      row.version !== undefined &&
+      row.version === item.version &&
+      row.bot === item.owner?.name &&
+      !!row.questionId &&
+      row.questionId === item.question?.eventId
+    )
+  }
   let shown = ''
   let shownStatus = ''
   const answering = new Set<string>()
@@ -540,6 +578,19 @@ export default function activate(
     const now = Date.now()
     const board = withAnswers(withSnoozes(raw, await snoozes(), now), await answered())
     if (!current()) return
+    if (snapshots.size) {
+      const rows = new Map(board.items.map((row) => [snapshotKey(row), row]))
+      for (const [key, snapshot] of snapshots) {
+        const row = rows.get(key)
+        if (
+          !row ||
+          !matches(snapshot.raw, row) ||
+          now - snapshot.fetchedAt > FRESH_DETAIL_MS ||
+          board.failures.some((f) => f.hostId === row.hostId && (f.wholeHost || f.bot === row.bot))
+        )
+          snapshots.delete(key)
+      }
+    }
     latest = board
     const waiting = waitingOnYou(board, now)
     const newItems: BotItem[] = []
@@ -623,6 +674,7 @@ export default function activate(
     log
   )
   async function read(force = false) {
+    if (force) clearDetails()
     await poll.refresh(false, force)
     return latest && poll.matchesSelection(latest.selectedHosts) ? latest : poll.board()
   }
@@ -652,55 +704,81 @@ export default function activate(
       : read(input?.refresh)
   )
   orca.panels.handle('hosts.select', async ({ hostIds }) => {
+    clearDetails()
     await poll.select(hostIds)
     return latest && poll.matchesSelection(latest.selectedHosts) ? latest : poll.board()
   })
-  orca.panels.handle('item.answer', async ({ number, answers, expectedQuestionEventId, hostId = 'local' }) => {
-    if (hostId !== 'local') return { sent: false, reason: t().remoteReadOnly, error: t().remoteReadOnly }
-    const key = itemKey(hostId, number)
-    if (answering.has(key)) return { sent: false, reason: t().answerInFlight, error: t().answerInFlight }
-    answering.add(key)
-    try {
-      const previous = await answered()
-      const result = await answerItem(runner, number, answers, previous[key]?.question ?? null, expectedQuestionEventId)
-      if (result.stale) {
-        void read().catch(log)
-        return result
-      }
-      if (result.sent && result.question) {
-        const question = result.question
-        await write(async () => {
-          unpersisted[key] = { question, at: Date.now() }
-          const stored = await storedAnswers().catch(() => null)
-          if (!stored) return
-          const sent = { ...stored, ...unpersisted }
-          // Prune only hosts with a complete snapshot. Offline and unselected hosts keep their receipts.
-          if (latest) {
-            const questions = new Map(poll.board().items.map((i) => [i.key, i.questionId]))
-            for (const [storedKey, receipt] of Object.entries(sent)) {
-              if (poll.completeAt(hostOfKey(storedKey)) > receipt.at && questions.get(storedKey) !== receipt.question)
-                delete sent[storedKey]
+  orca.panels.handle(
+    'item.answer',
+    async ({ number, answers, expectedVersion, expectedQuestionEventId, hostId = 'local' }) => {
+      if (hostId !== 'local') return { sent: false, reason: t().remoteReadOnly, error: t().remoteReadOnly }
+      const key = itemKey(hostId, number)
+      if (answering.has(key)) return { sent: false, reason: t().answerInFlight, error: t().answerInFlight }
+      answering.add(key)
+      try {
+        const previous = await answered()
+        const board = poll.board()
+        const row = board.items.find((item) => item.key === key)
+        const snapshot = row && snapshots.get(snapshotKey(row))
+        if (row) snapshots.delete(snapshotKey(row))
+        const fresh =
+          snapshot &&
+          matches(snapshot.raw, row) &&
+          !board.failures.some((f) => f.hostId === row.hostId && (f.wholeHost || f.bot === row.bot)) &&
+          Date.now() - snapshot.fetchedAt <= FRESH_DETAIL_MS &&
+          expectedQuestionEventId &&
+          expectedQuestionEventId === snapshot.raw.item?.question?.eventId &&
+          expectedVersion !== undefined &&
+          expectedVersion === snapshot.raw.item?.version
+        const result = await answerItem(
+          runner,
+          number,
+          answers,
+          previous[key]?.question ?? null,
+          expectedQuestionEventId,
+          process.env,
+          fresh ? snapshot.raw : undefined
+        )
+        if (result.stale) {
+          void read().catch(log)
+          return result
+        }
+        if (result.sent && result.question) {
+          const question = result.question
+          await write(async () => {
+            unpersisted[key] = { question, at: Date.now() }
+            const stored = await storedAnswers().catch(() => null)
+            if (!stored) return
+            const sent = { ...stored, ...unpersisted }
+            // Prune only hosts with a complete snapshot. Offline and unselected hosts keep their receipts.
+            if (latest) {
+              const questions = new Map(poll.board().items.map((i) => [i.key, i.questionId]))
+              for (const [storedKey, receipt] of Object.entries(sent)) {
+                if (poll.completeAt(hostOfKey(storedKey)) > receipt.at && questions.get(storedKey) !== receipt.question)
+                  delete sent[storedKey]
+              }
             }
-          }
-          // This delivery always wins over an older polling snapshot used for pruning.
-          sent[key] = unpersisted[key]
-          try {
-            await orca.storage.set(ANSWERS_KEY, sent)
-            savedAnswers = sent
-            for (const persisted of Object.keys(unpersisted)) delete unpersisted[persisted]
-          } catch (error) {
-            orca.log(messageOf(error))
-          }
-        })
-        if (latest) await poll.emit()
+            // This delivery always wins over an older polling snapshot used for pruning.
+            sent[key] = unpersisted[key]
+            try {
+              await orca.storage.set(ANSWERS_KEY, sent)
+              savedAnswers = sent
+              for (const persisted of Object.keys(unpersisted)) delete unpersisted[persisted]
+            } catch (error) {
+              orca.log(messageOf(error))
+            }
+          })
+          if (latest) void poll.emit().catch(log)
+        }
+        // the bot picks it up within seconds: read again soon to reflect any real Orca status transition
+        if (result.sent) later(() => void read().catch(log), SETTLE_MS)
+        return result
+      } finally {
+        detailRequests.delete(key)
+        answering.delete(key)
       }
-      // the bot picks it up within seconds: read again soon to reflect any real Orca status transition
-      if (result.sent) later(() => void read().catch(log), SETTLE_MS)
-      return result
-    } finally {
-      answering.delete(key)
     }
-  })
+  )
   orca.panels.handle('item.snooze', async ({ number, until, hostId }) => {
     const host = await poll.resolve(hostId, true)
     await write(async () => {
@@ -720,7 +798,35 @@ export default function activate(
     await poll.emit()
     return latest && poll.matchesSelection(latest.selectedHosts) ? latest : poll.board()
   })
-  orca.panels.handle('item.show', async ({ number, hostId }) => showItem(runner, number, await poll.resolve(hostId)))
+  orca.panels.handle('item.show', async ({ number, hostId }) => {
+    const key = itemKey(hostId ?? 'local', number)
+    const request = Symbol()
+    const previous = latest?.items.find((row) => row.key === key)
+    if (previous) snapshots.delete(snapshotKey(previous))
+    detailRequests.set(key, request)
+    try {
+      const host = await poll.resolve(hostId)
+      return await showItem(runner, number, host, (raw) => {
+        const row = latest?.items.find((row) => row.key === key)
+        if (
+          !row ||
+          host.id !== 'local' ||
+          detailRequests.get(key) !== request ||
+          answering.has(key) ||
+          !matches(raw, row)
+        )
+          return
+        // Retain only the fields needed by answerItem, never the description or event history.
+        const { status, version, title, owner, question } = raw.item!
+        snapshots.set(snapshotKey(row), {
+          raw: { item: { status, version, title, owner, question: { eventId: question?.eventId } } },
+          fetchedAt: Date.now()
+        })
+      })
+    } finally {
+      if (detailRequests.get(key) === request) detailRequests.delete(key)
+    }
+  })
   orca.panels.handle('chat.open', async ({ chatId, bot, hostId }) => {
     const host = await poll.resolve(hostId)
     const open = (workspaceId: string) => orca.host.call('workspace.open', { workspaceId })

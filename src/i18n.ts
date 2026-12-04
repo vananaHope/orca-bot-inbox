@@ -1,8 +1,8 @@
-// Every string the plugin shows or sends, in English and French. The worker and the panel both read
+// Every string the plugin shows or sends, in English, French and Korean. The worker and the panel both read
 // it, so it imports nothing: the panel loads modules without an extension, the worker with `.ts`.
 import type { ItemStatus } from './protocol'
 
-export type Language = 'en' | 'fr'
+export type Language = 'en' | 'fr' | 'ko'
 
 type Host = {
   document?: unknown
@@ -10,7 +10,7 @@ type Host = {
   process?: { env?: Record<string, string | undefined> }
 }
 
-/** The machine's language: the panel asks its page, the worker its runtime, then `LANG`. French or English. */
+/** The machine's language: the panel asks its page, the worker its runtime, then `LANG`. */
 export function detectLanguage(): Language {
   const host = globalThis as Host
   let locale = ''
@@ -23,7 +23,12 @@ export function detectLanguage(): Language {
     }
     if (!locale || locale === 'und') locale = host.process?.env?.LANG ?? ''
   }
-  return locale.toLowerCase().startsWith('fr') ? 'fr' : 'en'
+  return localeLanguage(locale)
+}
+
+export function localeLanguage(locale: string): Language {
+  const tag = locale.toLowerCase().split(/[-_]/)[0]
+  return tag === 'ko' || tag === 'fr' ? tag : 'en'
 }
 
 let current: Language = detectLanguage()
@@ -32,7 +37,7 @@ export const language = (): Language => current
 
 /** The language the person picked in the plugin's settings, or the machine's when they left it on auto. */
 export function resolveLanguage(setting: unknown): Language {
-  return setting === 'en' || setting === 'fr' ? setting : detectLanguage()
+  return setting === 'en' || setting === 'fr' || setting === 'ko' ? setting : detectLanguage()
 }
 
 /** Set from the plugin's Language setting, and by tests so they do not depend on the machine. */
@@ -50,6 +55,7 @@ const enShortDate = (at: number) => enDate(at, { month: 'short', day: 'numeric' 
 
 const en = {
   locale: 'en-US',
+  botsLabel: 'Bots',
   status: {
     needs_you: 'Needs you',
     in_progress: 'In progress',
@@ -118,7 +124,7 @@ const en = {
   sendFailedOpenChat: (cause: string) =>
     `Could not deliver the answer (${cause}). Open chat to reply directly in Orca.`,
   invalidItemNumber: 'Invalid item number',
-  remoteReadOnly: 'Remote items are read-only here. Use Open chat to answer the bot directly.',
+  remoteReadOnly: 'Choose or write a reply, then use Copy & Open chat to send it in the remote bot’s chat.',
   answerInFlight: 'An answer to this item is already being sent.',
   hostLabel: (name: string) => `Server ${name}`,
   unreachableHost: 'Orca could not connect to this server.',
@@ -196,6 +202,12 @@ const en = {
     sending: 'Sending…',
     openChatOf: (bot: string) => `Open ${bot}'s chat`,
     openChat: 'Open chat',
+    copyChat: 'Copy & Open chat',
+    copied: 'Answer copied.',
+    copyFailed: 'Could not copy the answer.',
+    pasteAnswer: 'Chat opened. Paste your answer and send it.',
+    chatOpened: 'Chat opened.',
+
     openingChat: 'Opening…',
     sentTo: (bot: string) =>
       `Delivered to ${bot}. Waiting for Orca item status to update — check in Open chat if it stays in Needs you.`,
@@ -232,6 +244,7 @@ const en = {
     replyLabel: (reply: string, bot: string) => `Reply ${reply} to ${bot}, chat message only`,
     snoozeTomorrowKey: 'Snooze until tomorrow, 9 AM (R)',
     snoozeTomorrow: 'Snooze until tomorrow, 9 AM',
+    quickCanceled: 'The item or question changed. The scheduled reply was canceled.',
     quickSent: (reply: string, bot: string, number: number) =>
       `"${reply}" delivered to ${bot}. Waiting for Orca to update item ${number}.`,
     chatNotOpened: 'The chat could not be opened',
@@ -274,6 +287,7 @@ const frToken = (token: string, at: number) =>
 
 const fr: Strings = {
   locale: 'fr-FR',
+  botsLabel: 'Bots',
   status: {
     needs_you: 'Besoin de toi',
     in_progress: 'En cours',
@@ -344,7 +358,8 @@ const fr: Strings = {
   sendFailedOpenChat: (cause) =>
     `Impossible de transmettre la réponse (${cause}). Ouvrez le chat pour répondre directement dans Orca.`,
   invalidItemNumber: 'Numéro de carte invalide',
-  remoteReadOnly: 'Les cartes distantes sont en lecture seule ici. Ouvrez le chat pour répondre directement au bot.',
+  remoteReadOnly:
+    'Choisissez ou rédigez une réponse, puis utilisez « Copier et ouvrir le chat » pour l’envoyer au bot distant.',
   answerInFlight: 'Une réponse à cette carte est déjà en cours d’envoi.',
   hostLabel: (name) => `Serveur ${name}`,
   unreachableHost: 'Orca n’a pas pu se connecter à ce serveur.',
@@ -416,6 +431,12 @@ const fr: Strings = {
     sending: 'Envoi…',
     openChatOf: (bot) => `Ouvrir le chat de ${bot}`,
     openChat: 'Ouvrir le chat',
+    copyChat: 'Copier et ouvrir le chat',
+    copied: 'Réponse copiée.',
+    copyFailed: 'Impossible de copier la réponse.',
+    pasteAnswer: 'Chat ouvert. Collez votre réponse et envoyez-la.',
+    chatOpened: 'Chat ouvert.',
+
     openingChat: 'Ouverture…',
     sentTo: (bot) =>
       `Transmise à ${bot}. En attente de mise à jour du statut dans Orca — ouvrez le chat si la carte reste en Besoin de toi.`,
@@ -452,6 +473,7 @@ const fr: Strings = {
     replyLabel: (reply, bot) => `Répondre ${reply} à ${bot}, simple message dans le chat`,
     snoozeTomorrowKey: 'Reporter à demain, 9 h (R)',
     snoozeTomorrow: 'Reporter à demain, 9 h',
+    quickCanceled: 'La carte ou la question a changé. L’envoi prévu a été annulé.',
     quickSent: (reply, bot, number) =>
       `« ${reply} » transmis à ${bot}. En attente de mise à jour de la carte ${number} dans Orca.`,
     chatNotOpened: "Le chat n'a pas pu être ouvert",
@@ -480,5 +502,207 @@ const fr: Strings = {
   }
 }
 
+const koDate = (at: number, options: Intl.DateTimeFormatOptions) => new Date(at).toLocaleDateString('ko-KR', options)
+const koShortDate = (at: number) => koDate(at, { month: 'long', day: 'numeric' })
+const koDay = (at: number) => koDate(at, { month: 'long', day: 'numeric', weekday: 'short' })
+const ko: Strings = {
+  locale: 'ko-KR',
+  botsLabel: '봇',
+  status: {
+    needs_you: '답변 필요',
+    in_progress: '진행 중',
+    waiting: '대기 중',
+    planned: '예정',
+    done: '완료',
+    canceled: '취소됨'
+  },
+  snoozedGroup: '나중에 보기',
+  age: (n, u) => n + { minute: '분', hour: '시간', day: '일' }[u],
+  shortDate: koShortDate,
+  dayLabel: koDay,
+  time: (at) => new Date(at).toLocaleTimeString('ko-KR', { hour: 'numeric', minute: '2-digit' }),
+  deadlineOn: (_, at) => koShortDate(at),
+  overdueSince: (_, at) => `${koShortDate(at)} 기한 지남`,
+  dueToday: '오늘',
+  relativeDay: (d) =>
+    typeof d === 'number'
+      ? ['일요일', '월요일', '화요일', '수요일', '목요일', '금요일', '토요일'][d]!
+      : { today: '오늘', tonight: '오늘 밤', tomorrow: '내일' }[d],
+  needYou: (n) => `답변이 필요한 항목 ${n}개`,
+  acrossBots: (n) => ` · 봇 ${n}개`,
+  forBot: (b, s) => `${b} · ${s}`,
+  oldestFor: (a) => `가장 오래 기다린 항목은 ${a}째 대기 중입니다.`,
+  oldestSince: (d) => `가장 오래된 항목은 ${d}부터 대기 중입니다.`,
+  waitsOn: (s) => `기다리는 내용: ${s}`,
+  more: (n) => `${n}개 더 보기`,
+  pr: {
+    failing: '검사 실패',
+    running: '검사 중',
+    passed: '검사 통과',
+    open: '열림',
+    draft: '초안',
+    merged: '병합됨',
+    closed: '닫힘'
+  },
+  snooze: {
+    tomorrow: '내일',
+    monday: '월요일',
+    week: '일주일 뒤',
+    name: (d) => `${koDay(d)} 오전 9시까지 미루기`,
+    when: (d) => `${koDay(d)} 오전 9시`
+  },
+  cutAt: (n) => `${n}개까지만 표시`,
+  answerBody: (n, title, answers) =>
+    [
+      `봇 받은편지함에서 보낸 항목 ${n} 「${title}」에 대한 소유자의 답변입니다.`,
+      '',
+      ...answers.map((a) => `질문: ${a.question}\n답변: ${a.reply}`),
+      '',
+      `답변에 따라 진행한 뒤 이 채팅에 회신하거나 orca bot item comment 또는 set 명령으로 항목 ${n}을 업데이트하세요.`
+    ].join('\n'),
+  answerSubject: (n) => `항목 ${n}에 대한 답변`,
+  pickAnAnswer: '답변을 선택하거나 입력하세요.',
+  noLongerNeedsYou: '이 항목에는 더 이상 답변이 필요하지 않습니다.',
+  alreadyAnswered: (b) => `이미 답변을 보냈습니다. ${b}의 항목 업데이트를 기다리고 있습니다.`,
+  questionChanged: '질문이 변경되었습니다. 새 질문을 확인하고 다시 답변하세요.',
+  sendFailedOpenChat: (c) => `답변을 보내지 못했습니다 (${c}). 채팅을 열어 직접 답변하세요.`,
+  invalidItemNumber: '항목 번호가 올바르지 않습니다.',
+  remoteReadOnly: '원격 항목은 봇 채팅에서 답변하세요. 여기서 답변을 작성하고 복사할 수 있습니다.',
+  answerInFlight: '이 항목에 답변을 보내는 중입니다.',
+  hostLabel: (n) => `서버 ${n}`,
+  unreachableHost: '서버에 연결하지 못했습니다.',
+  unknownHost: '등록된 Orca 서버를 선택하세요.',
+  discoveryFailed: (c) => `서버 목록을 갱신하지 못했습니다 (${c}).`,
+  invalidList: 'Orca 환경 목록이 올바르지 않습니다.',
+  invalidOption: 'CLI 옵션 값이 올바르지 않습니다.',
+  hostTimeout: '서버의 항목 조회 시간이 초과되었습니다.',
+  botHomeMissing: '이 서버에서 봇 작업 공간을 특정하지 못했습니다.',
+  chatGone: 'Orca에서 채팅이 더 이상 열려 있지 않습니다.',
+  chatMissingBot: '채팅을 다시 열 봇을 찾지 못했습니다.',
+  chatClosed: '닫힌 채팅을 다시 열 수 없습니다.',
+  chatClosedOpenedWorkspace: '채팅이 닫혀 봇 작업 공간을 열었습니다.',
+  chatPermissionDenied: (c) => `채팅을 열 권한이 없습니다 (${c}).`,
+  chatCliFailed: (c) => `채팅을 열지 못했습니다 (${c}).`,
+  readingYourAnswer: (b, t) => `${t}에 ${b}에게 보냈습니다. 항목 업데이트를 기다리는 중입니다.`,
+  unreadable: (b) => `읽지 못한 봇: ${b.join(', ')}`,
+  tooltipNothing: () => '봇 받은편지함 · 답변할 항목 없음',
+  tooltipIncomplete: (m) => `일부 항목을 집계하지 못했습니다${m}`,
+  tooltipWaiting: (c, b, m) => `봇 받은편지함 · ${c}${b}${m}`,
+  tooltipFailed: (r) => `봇을 읽지 못했습니다 (${r}).`,
+  notifyOne: (b) => `${b}에게 답변이 필요합니다`,
+  notifyMany: (n) => `답변할 새 항목 ${n}개`,
+  fields: { title: '제목', description: '설명', doneMeans: '완료 기준', status: '상태' },
+  movedAfterAnswer: (s) => `답변 후 상태 변경 · ${s}`,
+  moved: (s) => `상태 변경 · ${s}`,
+  created: '항목 생성',
+  editedFields: (f) => `수정한 필드: ${f}`,
+  edited: '수정됨',
+  panel: {
+    title: '봇 받은편지함',
+    filterByBot: '봇으로 필터링',
+    all: '전체',
+    chooseHosts: '표시할 Orca 호스트',
+    thisComputer: '이 컴퓨터',
+    onHost: (b, h) => `${b} · ${h}`,
+    hostShow: (h) => `${h} 항목 표시`,
+    hostHide: (h) => `${h} 항목 숨기기`,
+    hostLast: '호스트를 하나 이상 선택하세요.',
+    hostReading: '아직 읽지 않음',
+    hostUnreachable: (r) => `읽지 못했습니다${r ? ' · ' + r : ''}`,
+    hostsUpdating: '호스트 갱신 중…',
+    hostsFailed: '호스트 선택을 변경하지 못했습니다.',
+    itemOn: (h) => `${h} 항목`,
+    itemOnRemote: (h) => `${h} 항목 · 읽기 전용`,
+    readOnly: '읽기 전용',
+    deliveryOnly: '봇에게 채팅 메시지로 전달합니다. 푸시, PR, 병합 등 소유자 승인은 채팅이나 Orca 항목에서 진행하세요.',
+    botTitle: (b, n, o) => `${b} · 답변 필요 ${n}개 · 열린 항목 ${o}개`,
+    botLabel: (b, n) => `${b} · 답변 필요 ${n}개`,
+    linkedPrs: '연결된 풀 리퀘스트',
+    openPr: (r, s) => `GitHub에서 ${r} 열기${s ? ' · ' + s : ''}`,
+    snoozedBringBack: (d) => `${d}까지 미룸 · 지금 보기`,
+    snoozedInOrca: (d) => `Orca에서 ${d}까지 미룸`,
+    snoozedUntil: (d) => `${d}까지 미룸`,
+    snooze: '미루기',
+    snoozeMenu: '다시 표시할 시간',
+    waitLine: {
+      needsYou: '답변 필요',
+      answered: '답변 전송됨 · 봇 처리 대기 중',
+      waiting: '대기 중',
+      working: '작업 중',
+      planned: '작업 예정'
+    },
+    notSent: '답변을 보내지 못했습니다.',
+    send: (r) => (r ? `「${r}」 보내기` : '답변 보내기'),
+    sending: '전송 중…',
+    openChatOf: (b) => `${b} 채팅 열기`,
+    openChat: '채팅 열기',
+    openingChat: '여는 중…',
+    copyChat: '복사하고 채팅 열기',
+    copied: '답변을 복사했습니다.',
+    copyFailed: '답변을 복사하지 못했습니다.',
+    pasteAnswer: '채팅을 열었습니다. 답변을 붙여넣어 보내세요.',
+    chatOpened: '채팅을 열었습니다.',
+    sentTo: (b) => `${b}에게 답변을 보냈습니다. 아직 답변 필요 상태입니다. 채팅에서 처리 여부를 확인하세요.`,
+    deliveredPending: (b, t) =>
+      `${t}에 ${b}에게 답변을 보냈습니다. 아직 답변 필요 상태입니다. 채팅에서 처리 여부를 확인하세요.`,
+    loadingItem: '항목 읽는 중',
+    unreadableContent: (r) => `항목을 읽지 못했습니다 · ${r}`,
+    botAsks: '봇의 질문',
+    itemStands: '항목 현황',
+    suggested: '제안된 답변',
+    recommended: '추천',
+    moreReplies: (n) => `채팅에 답변 ${n}개 더 있음`,
+    ownAnswer: '직접 입력할 답변',
+    yourAnswer: '내 답변',
+    writeOwn: '또는 직접 입력하세요…',
+    write: '답변을 입력하세요…',
+    freeAnswer: '채팅에서 자유롭게 답변하세요.',
+    moreQuestions: (n) => `채팅에 질문 ${n}개 더 있음`,
+    showLess: '접기',
+    readMore: '더 읽기',
+    details: '세부 정보',
+    history: '기록',
+    older: (n) => `이전 기록 ${n}개 보기`,
+    you: '나',
+    newSince: '지난 방문 이후 새 항목',
+    newPrefix: '새 항목, ',
+    prOf: (r, l) => `${r} · ${l}`,
+    undoTitle: (r) => `「${r}」 전송 취소 (4초)`,
+    undoLabel: (r) => `「${r}」 전송 취소`,
+    undo: '취소',
+    sendingNow: '전송 중',
+    sentShort: (b) => `${b}에게 전송됨`,
+    replyTip: (r, b) => `${b}에게 「${r}」 보내기 (채팅 메시지 전용)`,
+    replyLabel: (r, b) => `${b}에게 「${r}」 메시지 보내기`,
+    snoozeTomorrowKey: '내일 오전 9시까지 미루기 (R)',
+    snoozeTomorrow: '내일 오전 9시까지 미루기',
+    quickCanceled: '항목이나 질문이 변경되어 예약한 답변 전송을 취소했습니다.',
+    quickSent: (r, b, n) => `${b}에게 「${r}」 전송됨 · 항목 ${n} 업데이트 대기 중`,
+    chatNotOpened: '채팅을 열지 못했습니다.',
+    refresh: '새로 고침',
+    readFailed: '항목을 읽지 못했습니다.',
+    reading: '항목을 읽는 중…',
+    cannotRead: '읽기 실패',
+    nothingFor: (b) => `${b}에 답변할 항목이 없습니다`,
+    nothing: '답변할 항목이 없습니다',
+    unread: (n) => `읽지 않음 ${n}개`,
+    carryOn: '봇이 다음 요청을 보내면 여기에 표시됩니다.',
+    partial: '일부 봇을 읽지 못했습니다.',
+    failure: (b, r) => `${b} · ${r}`,
+    refreshFailed: '최근 갱신 실패',
+    noneFiltered: '필터에 맞는 항목이 없습니다',
+    pickOther: '다른 봇을 선택하세요.',
+    keysTitle: '키보드 단축키',
+    keys: {
+      move: '다음 또는 이전 항목',
+      send: '추천 답변 보내기 또는 원격 항목 펼치기',
+      fold: '펼치기 또는 접기',
+      snooze: '내일 오전 9시까지 미루기',
+      chat: '봇 채팅 열기',
+      help: '도움말 표시 또는 숨기기'
+    }
+  }
+}
+
 /** The strings of the language in use, read at each call so a test can switch it. */
-export const t = (): Strings => (current === 'fr' ? fr : en)
+export const t = (): Strings => ({ en, fr, ko })[current]
