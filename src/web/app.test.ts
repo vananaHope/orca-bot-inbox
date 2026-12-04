@@ -1399,7 +1399,8 @@ test('KPI tiles filter by status and load closed items only when the closed tile
             number: 9,
             title: 'Closed today',
             status: 'done',
-            lastActivityAt: now
+            lastActivityAt: now,
+            closedAt: now
           },
           {
             hostId: 'local',
@@ -1408,7 +1409,8 @@ test('KPI tiles filter by status and load closed items only when the closed tile
             number: 8,
             title: 'Closed before',
             status: 'canceled',
-            lastActivityAt: now - 3 * 86_400_000
+            lastActivityAt: now - 3 * 86_400_000,
+            closedAt: now - 3 * 86_400_000
           }
         ],
         total: 2,
@@ -1542,16 +1544,21 @@ test('the running-workers chip updates in place when the count changes', async (
   })
 })
 
-const closedRow = (fields: Partial<ClosedItemSummary> = {}): ClosedItemSummary => ({
-  hostId: 'local',
-  hostName: 'SRP',
-  bot: 'CEO',
-  number: 9,
-  title: 'Closed here',
-  status: 'done',
-  lastActivityAt: Date.now(),
-  ...fields
-})
+// as Orca reads it: closed at its last activity unless the row says otherwise
+const closedRow = (fields: Partial<ClosedItemSummary> = {}): ClosedItemSummary => {
+  const at = fields.lastActivityAt ?? Date.now()
+  return {
+    hostId: 'local',
+    hostName: 'SRP',
+    bot: 'CEO',
+    number: 9,
+    title: 'Closed here',
+    status: 'done',
+    lastActivityAt: at,
+    closedAt: at,
+    ...fields
+  }
+}
 const closedPage = (items: ClosedItemSummary[], fields: Partial<ClosedPage> = {}): ClosedPage => ({
   items,
   total: items.length,
@@ -1588,12 +1595,11 @@ test('closed rows of a host taken off the selection leave the panel, and a page 
       await until(() => root.textContent!.includes('Remote closed'))
       assert.equal(root.querySelector('.kpi[data-kpi="closedToday"] .kpi-count')!.textContent, '2')
       post(boardOf([mine()], { selectedHosts: ['local'] }))
-      // gone from the first render of the new selection, before any effect forgets the list
+      // forgotten as the board arrives: the first render of the new selection shows none of it
       await new Promise<void>((done) => setImmediate(done))
-      assert.ok(root.textContent!.includes('Local closed'))
       assert.ok(!root.textContent!.includes('Remote closed'))
       // what was read for the earlier selection is read anew, never shown for this one
-      await until(() => !root.textContent!.includes('Local closed'))
+      assert.ok(!root.textContent!.includes('Local closed'))
       assert.ok(root.querySelector('[data-load-closed]'))
       assert.equal(root.querySelector('.kpi[data-kpi="closedToday"] .kpi-count')!.textContent, '—')
       click('[data-load-closed]')
@@ -1889,6 +1895,247 @@ test('a body item.show already read is searched, for a row that carried none', a
       typeSearch(root, window, 'roadmap')
       await until(() => root.querySelectorAll('button.item[data-number]').length === 1)
       assert.equal(rowOf(root, '1').getAttribute('data-number'), '1')
+    }
+  )
+})
+
+test('a second search finds the closed rows an earlier one read, with no request of its own', async () => {
+  await withPanel(
+    boardOf([mine()]),
+    {
+      'items.closed': (input: { query?: string }) =>
+        closedPage(input.query === 'release' ? [closedRow({ number: 30, title: 'Release roadmap' })] : [])
+    },
+    async ({ root, window, click, sent }) => {
+      typeSearch(root, window, 'release')
+      await until(() => !!root.querySelector('.search-empty .link'))
+      click('.search-empty .link')
+      await until(() => !!root.querySelector('.closed-rows'))
+      typeSearch(root, window, 'roadmap')
+      await until(() => root.querySelector('.closed-rows mark')?.textContent === 'roadmap')
+      assert.ok(root.querySelector('.closed-rows')!.textContent!.includes('Release roadmap'))
+      assert.ok(root.querySelector('.search-summary'))
+      assert.equal(sent('items.closed').length, 1)
+      // the first search keeps its own cursor: back to it, it is still read
+      typeSearch(root, window, 'release')
+      await until(() => root.querySelector('.closed-rows mark')?.textContent === 'Release')
+      assert.equal(sent('items.closed').length, 1)
+    }
+  )
+})
+
+for (const via of ['search', 'list'] as const)
+  test(`a closed row reopened while the next page of the ${via} is under way leaves no row unread`, async () => {
+    // the server's list, one row a page: the row the board shows open again leaves it
+    let list = [9, 10, 11]
+    let gate: Promise<void> | null = null
+    let early = false
+    const pageAt = (offset: number) =>
+      closedPage(
+        list.slice(offset, offset + 1).map((number) => closedRow({ number, title: `Old release ${number}` })),
+        { total: list.length, hasMore: offset + 1 < list.length }
+      )
+    const reopened = mine({ number: 9, title: 'Reopened', questionId: 'q9' })
+    await withPanel(
+      boardOf([mine()]),
+      {
+        'items.closed': async (input: { offset?: number }) => {
+          // read before the row reopened, or after: both must land right
+          const before = early ? pageAt(input.offset ?? 0) : null
+          if (gate) await gate
+          return before ?? pageAt(input.offset ?? 0)
+        }
+      },
+      async ({ root, window, click, sent, post, settle }) => {
+        const more = () =>
+          [...root.querySelectorAll<HTMLButtonElement>('.closed-body .more')].find(
+            (button) => button.textContent!.trim() === t().panel.closedMore
+          )
+        const offsets = () => sent('items.closed').map((input) => input.offset)
+        if (via === 'search') {
+          typeSearch(root, window, 'old release')
+          await until(() => !!root.querySelector('.search-empty .link'))
+          click('.search-empty .link')
+        } else {
+          click('.closed-group .group-head')
+          await until(() => !!root.querySelector('[data-load-closed]'))
+          click('[data-load-closed]')
+        }
+        await until(() => root.textContent!.includes('Old release 9') && !!more())
+        let release!: () => void
+        gate = new Promise((resolve) => (release = resolve))
+        more()!.click()
+        await until(() => sent('items.closed').length === 2)
+        list = [10, 11]
+        post(boardOf([mine(), reopened]))
+        await settle()
+        gate = null
+        release()
+        await until(() => root.textContent!.includes('Old release 10') && !!more())
+        more()!.click()
+        await until(() => root.textContent!.includes('Old release 11'))
+        assert.ok(!root.querySelector('.closed-rows')!.textContent!.includes('Old release 9'))
+        assert.deepEqual(offsets(), [0, 1, 0, 1])
+        // a first page the server listed before the row reopened, landing after the board says so
+        if (via === 'list') {
+          list = [9, 10, 11]
+          post(boardOf([mine()]))
+          await settle()
+          early = true
+          gate = new Promise((resolve) => (release = resolve))
+          click('.icon-button[aria-busy]')
+          await until(() => offsets().length === 5)
+          list = [10, 11]
+          post(boardOf([mine(), reopened]))
+          await settle()
+          early = false
+          gate = null
+          release()
+          await until(() => !!more() && !root.querySelector('.closed-body [role="status"]'))
+          more()!.click()
+          await until(() => root.textContent!.includes('Old release 10'))
+          assert.equal(offsets()[5], 0)
+        }
+      }
+    )
+  })
+
+test('a board cut to fit the bridge never clears an unknown outcome: only a whole board that lacks the row does', async () => {
+  const of = mine({ version: 1 })
+  const other = mine({ number: 2, version: 1, questionId: 'q2', title: 'Second decision' })
+  const local = boardOf([of, other])
+  await withPanel(
+    local,
+    {
+      'item.show': (input: { number: number }) => detailOf(input.number === 1 ? of : other, { version: 1 }),
+      'item.answer': () => ({ sent: false, outcome: 'unknown', error: 'x' })
+    },
+    async ({ root, click, window, post, settle }) => {
+      click(`button.item[data-number="${of.key}"]`)
+      await until(() => !!root.querySelector('input.own'))
+      const input = root.querySelector<HTMLInputElement>('input.own')!
+      input.value = 'Later'
+      input.dispatchEvent(new window.Event('input', { bubbles: true }))
+      await until(() => !root.querySelector<HTMLButtonElement>('.send-answer')!.disabled)
+      click('.send-answer')
+      await until(() => !!root.querySelector('.detail [role="alert"]'))
+      click(`button.item[data-number="${of.key}"]`)
+      await until(() => !root.querySelector('.detail'))
+      // the same selection and hosts, every host read, but the board was cut and this row left out
+      post(boardOf([other], { truncated: true }))
+      await until(() => !rowOf(root, of.key))
+      await settle()
+      post(local)
+      await until(() => !!rowOf(root, of.key))
+      await settle()
+      assert.ok(root.querySelector(`#item-${of.key} .quickbar`))
+      assert.equal(root.querySelector(`#item-${of.key} .quickbar .send`), null)
+      // a whole board without the row says it is gone
+      post(boardOf([other]))
+      await until(() => !rowOf(root, of.key))
+      await settle()
+      post(local)
+      await until(() => !!root.querySelector(`#item-${of.key} .quickbar .send`))
+    }
+  )
+})
+
+test('two boards in one turn that leave and pick a host again still drop a page read before them', async () => {
+  let release!: () => void
+  const held = new Promise<void>((resolve) => (release = resolve))
+  await withPanel(
+    boardOf([mine()]),
+    {
+      'items.closed': async () => {
+        await held
+        return closedPage([closedRow({ hostId: REMOTE, hostName: 'MyHome', title: 'Remote closed' })])
+      }
+    },
+    async ({ root, click, post, settle, sent }) => {
+      click('.kpi[data-kpi="closedToday"]')
+      await until(() => sent('items.closed').length === 1)
+      post(boardOf([mine()], { selectedHosts: ['local'] }))
+      post(boardOf([mine()]))
+      await settle()
+      release()
+      await settle()
+      await settle()
+      assert.ok(!root.textContent!.includes('Remote closed'))
+      assert.equal(root.querySelector('.kpi[data-kpi="closedToday"] .kpi-count')!.textContent, '—')
+    }
+  )
+})
+
+test('a body read for an earlier version is not searched once the row moved on', async () => {
+  const of = mine({ version: 3 })
+  await withPanel(
+    boardOf([of]),
+    { 'item.show': () => detailOf(of, { version: 3, description: 'The obsolete roadmap' }) },
+    async ({ root, click, window, post, settle }) => {
+      click('button.item')
+      await until(() => root.textContent!.includes('The obsolete roadmap'))
+      click('button.item')
+      await until(() => !root.querySelector('.detail'))
+      typeSearch(root, window, 'obsolete')
+      await until(() => !!root.querySelector('.search-summary'))
+      typeSearch(root, window, '')
+      await until(() => !root.querySelector('.search-summary'))
+      // the same question, a later version, folded: not read again until opened
+      post(boardOf([{ ...of, version: 4 }]))
+      await settle()
+      typeSearch(root, window, 'obsolete')
+      await until(() => !!root.querySelector('.search-empty'))
+    }
+  )
+})
+
+test('a late answer to an earlier search leaves the byte-budget error of the current one on screen', async () => {
+  let release!: () => void
+  const held = new Promise<void>((resolve) => (release = resolve))
+  await withPanel(
+    boardOf([mine()]),
+    {
+      'items.closed': async () => {
+        await held
+        return closedPage([])
+      }
+    },
+    async ({ root, window, click, settle, sent }) => {
+      typeSearch(root, window, 'abc')
+      await until(() => !!root.querySelector('.search-empty .link'))
+      click('.search-empty .link')
+      await until(() => sent('items.closed').length === 1)
+      typeSearch(root, window, '가'.repeat(200))
+      await until(() => !!root.querySelector<HTMLButtonElement>('.search-empty .link:not([disabled])'))
+      click('.search-empty .link')
+      await until(() => !!root.querySelector('.search-error'))
+      release()
+      await settle()
+      await settle()
+      assert.equal(root.querySelector('.search-error')?.textContent, t().panel.searchTooLong(512))
+      assert.equal(sent('items.closed').length, 1)
+    }
+  )
+})
+
+test('a closed page that carries a host outside the selection shows only the selected hosts', async () => {
+  await withPanel(
+    boardOf([mine()], { selectedHosts: ['local'] }),
+    {
+      'items.closed': () =>
+        closedPage([
+          closedRow({ title: 'Local closed' }),
+          closedRow({ hostId: REMOTE, hostName: 'MyHome', title: 'Remote closed' })
+        ])
+    },
+    async ({ root, click, window }) => {
+      click('.kpi[data-kpi="closedToday"]')
+      await until(() => root.textContent!.includes('Local closed'))
+      assert.ok(!root.textContent!.includes('Remote closed'))
+      assert.equal(root.querySelector('.kpi[data-kpi="closedToday"] .kpi-count')!.textContent, '1')
+      typeSearch(root, window, 'closed')
+      await until(() => !!root.querySelector('.search-summary'))
+      assert.ok(!root.textContent!.includes('Remote closed'))
     }
   )
 })

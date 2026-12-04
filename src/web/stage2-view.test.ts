@@ -169,7 +169,13 @@ test('KPI tiles count open statuses from the worker and closed items only once r
   )
   const today = kpiTiles(
     board,
-    { items: [{ lastActivityAt: NOW }, { lastActivityAt: NOW - 3 * DAY }], complete: false },
+    {
+      items: [
+        { lastActivityAt: NOW, closedAt: NOW },
+        { lastActivityAt: NOW - 3 * DAY, closedAt: NOW - 3 * DAY }
+      ],
+      complete: false
+    },
     NOW
   )
   assert.deepEqual([today[4]!.count, today[4]!.partial], [1, true])
@@ -241,10 +247,14 @@ test('a detail already read is searched by its body, even for a row that carried
 })
 
 test('closed today counts what closed today, not what was only touched today', () => {
-  const tile = (items: { lastActivityAt?: number; closedAt?: number }[]) =>
-    kpiTiles(board, { items, complete: true }, NOW).find((t) => t.key === 'closedToday')!.count
+  const tileOf = (items: { lastActivityAt?: number; closedAt?: number }[]) =>
+    kpiTiles(board, { items, complete: true }, NOW).find((t) => t.key === 'closedToday')!
+  const tile = (items: { lastActivityAt?: number; closedAt?: number }[]) => tileOf(items).count
   assert.equal(tile([{ lastActivityAt: NOW, closedAt: NOW - DAY }]), 0)
   assert.equal(tile([{ lastActivityAt: NOW, closedAt: NOW }]), 1)
-  // an Orca that leaves the closing time out falls back to the last activity
-  assert.equal(tile([{ lastActivityAt: NOW }]), 1)
+  assert.equal(tileOf([{ lastActivityAt: NOW, closedAt: NOW }]).partial, false)
+  // an Orca that leaves the closing time out: a row touched today is not counted as closed today, and the
+  // count says it may be short
+  assert.deepEqual(tileOf([{ lastActivityAt: NOW }]), { ...tileOf([]), count: 0, partial: true })
+  assert.deepEqual(tileOf([{ lastActivityAt: NOW - DAY }]), { ...tileOf([]), count: 0, partial: false })
 })

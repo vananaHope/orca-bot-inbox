@@ -590,7 +590,7 @@ export type KpiTile = { key: ItemStatus | 'closedToday'; label: string; count: n
 
 /**
  * The counts on top of the board: the open statuses from the worker's counts (else counted from the
- * rows), and the items closed today among those already read, or null while none were read.
+ * rows), and the items known to have closed today among those already read, or null while none were read.
  */
 export function kpiTiles(
   board: Pick<Board, 'counts' | 'items' | 'truncated'>,
@@ -601,6 +601,12 @@ export function kpiTiles(
   const counts = board.counts
   const startOfToday = new Date(new Date(now).toDateString()).getTime()
   const strings = t()
+  // a row with no closing time may have closed today, or long before its last activity: not counted, but it
+  // leaves the count short of certain
+  const closedToday = closed?.items.filter((row) => typeof row.closedAt === 'number' && row.closedAt >= startOfToday)
+  const unsure = closed?.items.some(
+    (row) => typeof row.closedAt !== 'number' && (row.lastActivityAt ?? 0) >= startOfToday
+  )
   const open = (key: ItemStatus, value: number | undefined): KpiTile => ({
     key,
     label: strings.status[key],
@@ -615,8 +621,8 @@ export function kpiTiles(
     {
       key: 'closedToday',
       label: strings.panel.closedToday,
-      count: closed ? closed.items.filter((row) => closedAtOf(row) >= startOfToday).length : null,
-      partial: !!closed && !closed.complete
+      count: closedToday ? closedToday.length : null,
+      partial: !!closed && (!closed.complete || !!unsure)
     }
   ]
 }
