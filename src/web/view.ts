@@ -19,7 +19,30 @@ export type Choices = {
   uncapped: GroupKey[]
 }
 
-export type BotChip = { key: string; name: string; avatar: string | null; needsYou: number; open: number }
+export type BotChip = {
+  key: string
+  name: string
+  /** The host's name once several may be on screen, else null. */
+  host: string | null
+  /** A bot of the same name lives on another host: the name alone does not tell them apart. */
+  shared: boolean
+  remote: boolean
+  avatar: string | null
+  needsYou: number
+  open: number
+}
+
+export type HostChip = {
+  id: string
+  name: string
+  remote: boolean
+  selected: boolean
+  /** The only host left selected, which a press cannot take away. */
+  last: boolean
+  state: 'ok' | 'reading' | 'partial' | 'failed'
+  /** Why it could not be read, when it could not. */
+  reason: string | null
+}
 
 export type GroupView = {
   status: GroupKey
@@ -37,18 +60,92 @@ export type View = {
   since: string | null
   bots: BotChip[]
   bot: string | null
+  /** What each host is called, or null while only this computer is read and no badge is needed. */
+  hostNames: Record<string, string> | null
   groups: GroupView[]
   empty: 'none' | 'filtered' | null
 }
 
+/** Each host as the panel calls it: hosts of one name are told apart by as much of their ids' end as it takes. */
+export function hostNames(board: Pick<Board, 'hosts'>): Record<string, string> {
+  const named = board.hosts.map((host) => ({
+    id: host.id,
+    // Orca gives this computer no name before it has listed its hosts
+    name: host.id === 'local' && host.name === 'local' ? t().panel.thisComputer : host.name
+  }))
+  const uses = (name: string) => named.filter((host) => host.name === name).length
+  const labels = (length: number) =>
+    named.map(({ id, name }) => (id !== 'local' && uses(name) > 1 ? `${name} (${id.slice(-length)})` : name))
+  const longest = Math.max(0, ...named.map(({ id }) => id.length))
+  let length = 6
+  while (length < longest && new Set(labels(length)).size < named.length) length++
+  const told = labels(length)
+  return Object.fromEntries(named.map(({ id }, at) => [id, told[at]!]))
+}
+
+/** The hosts to choose from: none while no remote server is paired, so a local-only panel stays as it was. */
+export function hostChips(board: Board, selected: readonly string[] = board.selectedHosts): HostChip[] {
+  if (!board.hosts.some((host) => host.id !== 'local')) return []
+  const names = hostNames(board)
+  const count = board.hosts.filter((host) => selected.includes(host.id)).length
+  return board.hosts.map((host) => {
+    const on = selected.includes(host.id)
+    const failures = on ? board.failures.filter((failure) => failure.hostId === host.id) : []
+    const whole = failures.find((failure) => failure.wholeHost)
+    const failed = host.reachable === false || whole !== undefined
+    return {
+      id: host.id,
+      name: names[host.id]!,
+      remote: host.id !== 'local',
+      selected: on,
+      last: on && count === 1,
+      state: failed
+        ? 'failed'
+        : !on
+          ? 'ok'
+          : host.reachable === undefined
+            ? 'reading'
+            : failures.length
+              ? 'partial'
+              : 'ok',
+      reason: failed ? (host.error ?? whole?.reason ?? null) : null
+    }
+  })
+}
+
+/** The selection once one host is pressed, in the board's order, or null when none would be left. */
+export function toggleHost(board: Pick<Board, 'hosts'>, selected: readonly string[], id: string): string[] | null {
+  const next = board.hosts
+    .map((host) => host.id)
+    .filter((host) => (host === id ? !selected.includes(host) : selected.includes(host)))
+  return next.length ? next : null
+}
+
+/** A bot without a mascot on screen: always two letters when its name has two, so one word is not a single letter. */
+export function initials(name: string): string {
+  const words = name.split(/\s+/).flatMap((word) => {
+    const letters = [...word].filter((char) => /[\p{L}\p{N}]/u.test(char))
+    return letters.length ? [letters] : []
+  })
+  const picked = words.length > 1 ? [words[0]![0]!, words[1]![0]!] : (words[0] ?? [...name.trim()]).slice(0, 2)
+  return picked.join('').toUpperCase()
+}
+
+/** A bot as a sentence names it: with its host only when its name alone is ambiguous. */
+export const botLabel = (chip: Pick<BotChip, 'name' | 'host' | 'shared'>) =>
+  chip.shared && chip.host ? t().panel.onHost(chip.name, chip.host) : chip.name
+
 /** The bots in the strip: those with something waiting on you first, then by name. */
-function botChips(board: Board, now: number): BotChip[] {
+function botChips(board: Board, names: Record<string, string> | null, now: number): BotChip[] {
   const groups = new Map<string, BotChip>()
   for (const item of board.items) {
     const key = botKey(item)
     const chip = groups.get(key) ?? {
       key,
       name: item.bot,
+      host: names ? (names[item.hostId] ?? item.hostName) : null,
+      shared: false,
+      remote: item.hostId !== 'local',
       avatar: item.hostId === 'local' ? (board.avatars[item.bot] ?? null) : null,
       needsYou: 0,
       open: 0
@@ -57,13 +154,19 @@ function botChips(board: Board, now: number): BotChip[] {
     if (item.status === 'needs_you' && !isSnoozed(item, now)) chip.needsYou++
     groups.set(key, chip)
   }
-  return [...groups.values()].sort(
+  const chips = [...groups.values()]
+  for (const chip of chips) chip.shared = chips.some((other) => other !== chip && other.name === chip.name)
+  return chips.sort(
     (a, b) => b.needsYou - a.needsYou || a.name.localeCompare(b.name, language()) || a.key.localeCompare(b.key)
   )
 }
 
 export function buildView(board: Board, chosen: Choices, now = Date.now()): View {
-  const bots = botChips(board, now)
+  const names =
+    board.selectedHosts.some((id) => id !== 'local') || board.items.some((item) => item.hostId !== 'local')
+      ? hostNames(board)
+      : null
+  const bots = botChips(board, names, now)
   // a stored choice whose bot left the board falls back to all, instead of hiding everything
   const picked = bots.find((chip) => chip.key === chosen.bot)
   const bot = picked?.key ?? null
@@ -98,7 +201,7 @@ export function buildView(board: Board, chosen: Choices, now = Date.now()): View
       count === 0
         ? null
         : picked
-          ? strings.forBot(picked.name, strings.needYou(count))
+          ? strings.forBot(botLabel(picked), strings.needYou(count))
           : `${strings.needYou(count)}${waitingBots > 1 ? strings.acrossBots(waitingBots) : ''}`,
     since:
       oldestAt === null
@@ -108,6 +211,7 @@ export function buildView(board: Board, chosen: Choices, now = Date.now()): View
           : strings.oldestSince(whenLabel(oldestAt, now)),
     bots,
     bot,
+    hostNames: names,
     groups,
     empty: groups.length ? null : board.items.length ? 'filtered' : 'none'
   }

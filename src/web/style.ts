@@ -56,9 +56,30 @@ main { padding: 10px 8px 16px; display: flex; flex-direction: column; gap: 12px;
 .bot .count { position: absolute; top: -2px; right: -3px; min-width: 15px; height: 15px; padding: 0 4px; border-radius: 999px; background: var(--needs); color: #1c1200; font-size: 9.5px; font-weight: 700; line-height: 15px; text-align: center; box-shadow: 0 0 0 2px var(--surface); }
 .avatar { flex: none; display: block; border-radius: 7px; object-fit: cover; background: var(--muted); }
 .avatar.fallback { display: grid; place-items: center; color: var(--muted-fg); font-size: 11px; font-weight: 600; }
+.avatar.fallback.remote { box-shadow: inset 0 0 0 1px var(--input); }
+/* bots of one name on two hosts: the tile widens to say which */
+.bot.shared { display: flex; align-items: center; gap: 5px; width: auto; max-width: 132px; padding: 0 8px 0 4px; }
+.bot-host { color: var(--muted-fg); font-size: 11px; }
+.bot.shared[aria-pressed="true"] .bot-host { color: var(--fg); }
+
+/* the host strip: which Orca hosts the panel reads, once a remote server is paired */
+.hosts { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; padding: 0 2px; }
+.host { display: inline-flex; align-items: center; gap: 5px; min-width: 0; max-width: min(100%, 180px); height: 26px; padding: 0 9px; border: 1px solid var(--border); border-radius: 999px; background: none; color: var(--muted-fg); font-size: 11px; font-weight: 500; cursor: pointer; }
+.host:hover { background: var(--hover); color: var(--fg); }
+.host[aria-pressed="true"] { border-color: var(--input); background: var(--hover); color: var(--fg); }
+.host[aria-disabled="true"] { cursor: default; }
+.host:focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; }
+.host.reading { border-style: dashed; }
+.host.failed { border-color: color-mix(in srgb, var(--destructive) 45%, transparent); }
+.host-flag { flex: none; width: 13px; height: 13px; border-radius: 50%; background: var(--needs); color: #1c1200; font-size: 9.5px; font-weight: 700; line-height: 13px; text-align: center; }
+.host.failed .host-flag { background: var(--destructive); color: #fff; }
+.hosts-note { display: inline-flex; align-items: center; gap: 5px; padding: 0 4px; color: var(--muted-fg); font-size: 11px; }
+.host-badge { flex: 0 1 auto; max-width: 110px; padding: 0 5px; border: 1px solid var(--border); border-radius: 4px; background: var(--muted); color: var(--muted-fg); font-size: 10px; font-weight: 500; line-height: 15px; }
+.read-only { flex: none; color: var(--muted-fg); font-size: 10px; font-weight: 500; line-height: 15px; padding: 0 5px; border: 1px dashed var(--input); border-radius: 4px; }
 
 .hint { margin-left: auto; font-size: 10.5px; color: var(--muted-fg); text-align: right; }
 
+.headline, .who, .notice, .note { overflow-wrap: anywhere; }
 .notice { margin: 0 4px; padding: 8px 10px; border-radius: 6px; border: 1px solid var(--border); background: var(--muted); font-size: 11px; }
 .notice.danger { border-color: color-mix(in srgb, var(--destructive) 45%, transparent); }
 .notice strong { display: block; margin-bottom: 2px; }
@@ -78,9 +99,12 @@ main { padding: 10px 8px 16px; display: flex; flex-direction: column; gap: 12px;
 .item:hover { background: var(--hover); }
 .item.copied { background: color-mix(in srgb, var(--success) 14%, transparent); }
 .item .text, .item .title:not(.clamp1), .item .ask:not(.clamp1) { display: block; }
-.item .title { margin: 0; font-size: 12.5px; font-weight: 500; line-height: 1.35; }
+.item .title { margin: 0; font-size: 12.5px; font-weight: 500; line-height: 1.35; overflow-wrap: anywhere; }
 .item .number { color: var(--muted-fg); font-weight: 400; margin-right: 5px; }
 .item .ask { margin: 2px 0 0; font-size: 11.5px; color: var(--muted-fg); line-height: 1.4; }
+.item .meta { display: flex; align-items: center; gap: 6px; min-width: 0; margin: 2px 0 0; }
+.item .meta .ask { flex: 1 1 0; min-width: 0; margin: 0; }
+.item .meta .host-badge { max-width: 45%; }
 .item .by { color: var(--fg); opacity: .8; }
 .item .side { display: flex; flex-direction: column; align-items: flex-end; gap: 5px; padding-top: 1px; }
 .item .age { display: inline-flex; align-items: center; gap: 3px; font-size: 11px; color: var(--muted-fg); white-space: nowrap; }
@@ -103,7 +127,7 @@ li.expanded .item:hover { background: transparent; }
 li.expanded .item .title { font-size: 13px; font-weight: 600; }
 .detail { display: flex; flex-direction: column; gap: 10px; max-width: calc(62ch + 54px); padding: 0 10px 12px 44px; }
 .decision { display: flex; flex-direction: column; gap: 10px; }
-.who { margin: 0; display: flex; align-items: center; gap: 6px; font-size: 11px; color: var(--muted-fg); }
+.who { margin: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 3px 6px; font-size: 11px; color: var(--muted-fg); }
 .who strong { color: var(--fg); font-weight: 600; }
 .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--waiting); flex: none; }
 .dot.needs_you { background: var(--needs); }
@@ -114,6 +138,7 @@ li.expanded .item .title { font-size: 13px; font-weight: 600; }
 .q-n { color: var(--muted-fg); font-weight: 500; margin-right: 5px; }
 .replies { display: flex; flex-direction: column; gap: 1px; margin: 0; padding: 0; list-style: none; }
 .replies li { display: grid; grid-template-columns: 18px auto 1fr; align-items: baseline; column-gap: 8px; padding: 2px 0; font-size: 12.5px; }
+.replies span { min-width: 0; overflow-wrap: anywhere; }
 .replies .k { color: var(--muted-fg); font-size: 11px; }
 .replies li.recommended { font-weight: 600; }
 .replies li:has(.reply) { display: block; padding: 0; }
@@ -123,7 +148,6 @@ li.expanded .item .title { font-size: 13px; font-weight: 600; }
 .reply:focus-visible, .own:focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; }
 .own { width: 100%; height: 28px; padding: 0 9px; border: 1px solid var(--input); border-radius: 6px; background: transparent; color: var(--fg); font: inherit; font-size: 12px; }
 .own::placeholder { color: var(--muted-fg); }
-.answer:disabled { opacity: .45; cursor: default; }
 .sent { display: flex; align-items: center; gap: 6px; margin: 0; font-size: 12px; color: var(--success); }
 .replies .tag { color: var(--needs); font-size: 11px; font-weight: 500; }
 
@@ -131,18 +155,27 @@ li.expanded .item .title { font-size: 13px; font-weight: 600; }
 .free { margin: 0; font-size: 11px; }
 .small { margin: 0; font-size: 11px; }
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
-.actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 2px; }
-.answer { display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 12px; border: 0; border-radius: 6px; background: var(--orca-primary, #ededed); color: var(--orca-primary-foreground, #171717); font-size: 12px; font-weight: 600; cursor: pointer; }
-.answer:hover { opacity: .9; }
+.actions { position: relative; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 2px; }
+.open-chat { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; height: 28px; padding: 0 12px; border: 0; border-radius: 6px; background: var(--orca-primary, #ededed); color: var(--orca-primary-foreground, #171717); font-size: 12px; font-weight: 600; cursor: pointer; }
+.open-chat:hover { opacity: .9; }
+.open-chat[aria-busy="true"] { opacity: .6; cursor: default; }
+/* sending into the chat is the second choice: outlined, under the answer, with what it does not do */
+.submit { display: flex; flex-direction: column; align-items: flex-start; gap: 5px; }
+.send-answer { display: inline-flex; align-items: center; max-width: 100%; height: 28px; padding: 0 12px; border: 1px solid var(--input); border-radius: 6px; background: none; color: var(--fg); font-size: 12px; font-weight: 500; cursor: pointer; }
+.send-answer:hover { background: var(--hover); }
+.send-answer:disabled { opacity: .45; cursor: default; background: none; }
+.remote-note { padding: 7px 9px; border: 1px dashed var(--input); border-radius: 6px; color: var(--muted-fg); }
+.row-note { padding: 0 6px 8px 44px; }
 .quiet { display: inline-flex; align-items: center; gap: 5px; height: 28px; padding: 0 8px; border: 0; border-radius: 6px; background: none; color: var(--muted-fg); font-size: 11.5px; cursor: pointer; }
 .quiet:hover { background: var(--hover); color: var(--fg); }
 .quiet.static { cursor: default; }
 .quiet.static:hover { background: none; color: var(--muted-fg); }
-.menu-anchor { position: relative; display: inline-flex; }
-.menu { position: absolute; z-index: 5; top: 30px; left: 0; display: flex; flex-direction: column; min-width: 210px; padding: 4px; border: 1px solid var(--border); border-radius: 8px; background: var(--muted); box-shadow: 0 8px 24px rgba(0,0,0,.35); }
+/* the menu hangs from the whole action row, so a narrow sidebar never cuts it */
+.menu-anchor { display: inline-flex; }
+.menu { position: absolute; z-index: 5; top: calc(100% + 2px); left: 0; display: flex; flex-direction: column; min-width: min(210px, 100%); max-width: 100%; padding: 4px; border: 1px solid var(--border); border-radius: 8px; background: var(--muted); box-shadow: 0 8px 24px rgba(0,0,0,.35); }
 .menu button { display: flex; justify-content: space-between; gap: 12px; padding: 6px 8px; border: 0; border-radius: 5px; background: none; text-align: left; font-size: 12px; cursor: pointer; }
 .menu button:hover, .menu button:focus-visible { background: var(--hover); outline: none; }
-.answer:focus-visible, .quiet:focus-visible, .link:focus-visible, .fold-head:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
+.open-chat:focus-visible, .send-answer:focus-visible, .quiet:focus-visible, .link:focus-visible, .fold-head:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
 .explanation { display: flex; flex-direction: column; gap: 3px; }
 .clamp3 { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; }
 .clamp3 .md > * { display: inline; margin: 0; }
@@ -185,20 +218,25 @@ li.expanded .item:focus-visible { outline-offset: -2px; border-radius: 8px 8px 0
 .fresh { display: inline-block; width: 7px; height: 7px; margin-right: 6px; border-radius: 50%; background: var(--fresh); vertical-align: 1px; }
 .fresh-count { color: var(--fresh); font-weight: 600; }
 .rows > li { position: relative; }
-li.triage { border-radius: 8px; }
+li.acts { border-radius: 8px; }
+/* three actions need a little more than the age does */
+li.three .item { grid-template-columns: 28px minmax(0, 1fr) minmax(76px, max-content); }
+li.three .quickbar { width: 76px; }
 /* hover actions sit over the end of the row, as in Gmail or Linear: the row never changes height */
 /* hover actions take the trailing column's place, never the title's: the title always stops before it (Primer's trailing actions) */
 .quickbar { position: absolute; top: 6px; right: 6px; width: 62px; display: flex; justify-content: flex-end; align-items: center; gap: 2px; background: var(--hover-solid); opacity: 0; pointer-events: none; }
-li.triage:hover .quickbar, li.triage:focus-within .quickbar, li.triage.selected .quickbar, .quickbar.active { opacity: 1; pointer-events: auto; }
-li.triage:hover .item, li.triage:focus-within .item, li.triage.selected .item { background: var(--hover-solid); }
+li.acts:hover .quickbar, li.acts:focus-within .quickbar, li.acts.selected .quickbar, .quickbar.active { opacity: 1; pointer-events: auto; }
+li.acts:hover .item, li.acts:focus-within .item, li.acts.selected .item { background: var(--hover-solid); }
 li.selected { box-shadow: inset 2px 0 0 var(--fresh); }
-.icon-button.small { width: 26px; height: 24px; }
+.icon-button.small { width: 24px; height: 24px; }
+.icon-button.chat { background: var(--orca-primary, #ededed); color: var(--orca-primary-foreground, #171717); }
+.icon-button.chat:hover { background: var(--orca-primary, #ededed); color: var(--orca-primary-foreground, #171717); opacity: .9; }
 .icon-button.send { position: relative; color: var(--fg); }
 /* the reply the check sends, said before the press: shown at once, unlike the browser's own tooltip */
-.icon-button.send::after { content: attr(data-tip); position: absolute; right: 0; bottom: calc(100% + 6px); z-index: 6; max-width: 260px; padding: 4px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--muted); color: var(--fg); font-size: 11.5px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; box-shadow: 0 4px 14px rgba(0,0,0,.3); opacity: 0; pointer-events: none; transition: opacity .08s; }
+.icon-button.send::after { content: attr(data-tip); position: absolute; right: 0; bottom: calc(100% + 6px); z-index: 6; width: max-content; max-width: min(260px, 78vw); padding: 4px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--muted); color: var(--fg); font-size: 11.5px; font-weight: 500; text-align: left; overflow-wrap: anywhere; box-shadow: 0 4px 14px rgba(0,0,0,.3); opacity: 0; pointer-events: none; transition: opacity .08s; }
 .icon-button.send:hover::after, .icon-button.send:focus-visible::after, li.selected .icon-button.send::after { opacity: 1; }
-.icon-button.undo { width: auto; padding: 0 6px; font-size: 11px; color: var(--fg); }
-.quickbar .quick-note { padding: 0 6px; }
+.icon-button.undo { width: auto; padding: 0 4px; font-size: 11px; color: var(--fg); }
+.quickbar .quick-note { padding: 0 4px; }
 .announce { margin: -6px 0 0; padding: 0 4px; min-height: 0; font-size: 11px; color: var(--success); }
 .announce:empty { display: none; }
 @media (prefers-reduced-motion: reduce) { .quickbar { transition-duration: 0s; } }
@@ -219,4 +257,10 @@ kbd { font: 10px ui-monospace, SFMono-Regular, Menlo, monospace; padding: 0 4px;
 .pr:hover { background: var(--muted); }
 .pr:focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; }
 .pr .muted { font-size: 11px; }
+/* the narrowest sidebar: the detail gives up its indent before its words */
+@media (max-width: 340px) {
+  .detail { padding-left: 10px; }
+  .row-note { padding-left: 10px; }
+  .item { column-gap: 8px; }
+}
 `
