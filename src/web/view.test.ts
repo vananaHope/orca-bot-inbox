@@ -1,16 +1,21 @@
 import { assert, test } from 'orca/testing'
-import type { Board, LinkedPr } from '../protocol'
+import { t } from '../i18n'
+import type { Board, HostInfo, LinkedPr } from '../protocol'
 import { DAY, NOW, inLanguage, item } from '../test-fixtures'
 import {
   buildView as buildCurrentView,
   DEFAULT_OPEN,
+  hostChips,
+  hostNames,
+  initials,
   isDetailFresh,
   moreLabel,
   NEEDS_YOU_CAP,
   pruneStaleDetails,
   prSummary,
   ROW_CAP,
-  snoozeChoices
+  snoozeChoices,
+  toggleHost
 } from './view'
 
 const board = (items: Board['items'], avatars: Board['avatars'] = {}): Board => ({
@@ -217,4 +222,164 @@ test('stale cached details are detected and pruned when the board item moves to 
   assert.equal(1 in pruned, false)
   assert.equal(pruned[2]?.detail?.questionEventId, 'e200')
   assert.equal(3 in pruned, false)
+})
+
+const srp: HostInfo = { id: 'local', name: 'SRP', reachable: true, readBots: ['CEO'] }
+const home: HostInfo = { id: 'env-home', name: 'MyHome', reachable: true, readBots: ['CEO'] }
+const multi = (fields: Partial<Board> = {}): Board => ({
+  ...board([
+    item({ number: 1, bot: 'CEO', hostName: 'SRP' }),
+    item({ number: 1, bot: 'CEO', hostId: 'env-home', hostName: 'MyHome' }),
+    item({ number: 2, bot: 'QA', hostId: 'env-home', hostName: 'MyHome' })
+  ]),
+  avatars: { CEO: 'data:image/svg+xml;base64,AA', QA: 'data:image/svg+xml;base64,BB' },
+  hosts: [srp, home],
+  selectedHosts: ['local', 'env-home'],
+  ...fields
+})
+
+test('the host chips stay away until a remote server is paired, then show each host and its state', () => {
+  assert.deepEqual(hostChips(multi({ hosts: [srp], selectedHosts: ['local'] })), [])
+  assert.deepEqual(hostChips(multi({ hosts: [], selectedHosts: ['local'] })), [])
+  const state = (data: Board) => hostChips(data).map((chip) => [chip.name, chip.selected, chip.last, chip.state])
+  assert.deepEqual(state(multi()), [
+    ['SRP', true, false, 'ok'],
+    ['MyHome', true, false, 'ok']
+  ])
+  assert.deepEqual(state(multi({ hosts: [srp, { id: 'env-home', name: 'MyHome' }], selectedHosts: ['local'] })), [
+    ['SRP', true, true, 'ok'],
+    ['MyHome', false, false, 'ok']
+  ])
+  assert.deepEqual(state(multi({ hosts: [srp, { id: 'env-home', name: 'MyHome' }] }))[1], [
+    'MyHome',
+    true,
+    false,
+    'reading'
+  ])
+  assert.equal(hostChips(multi({ failures: [{ hostId: 'env-home', bot: 'QA', reason: 'cut' }] }))[1]!.state, 'partial')
+  const offline = hostChips(multi({ hosts: [srp, { ...home, reachable: false, error: 'timeout' }] }))[1]!
+  assert.deepEqual([offline.state, offline.reason], ['failed', 'timeout'])
+  // a selection on its way is drawn before the worker confirms it
+  assert.deepEqual(
+    hostChips(multi(), ['env-home']).map((chip) => [chip.selected, chip.last]),
+    [
+      [false, false],
+      [true, true]
+    ]
+  )
+})
+
+test('pressing a host adds it or takes it away in board order, and never takes the last one', () => {
+  const data = multi()
+  assert.deepEqual(toggleHost(data, ['env-home'], 'local'), ['local', 'env-home'])
+  assert.deepEqual(toggleHost(data, ['local', 'env-home'], 'local'), ['env-home'])
+  assert.equal(toggleHost(data, ['local'], 'local'), null)
+  // a host that left the catalog is not sent back: the worker would refuse the whole selection
+  assert.deepEqual(toggleHost(data, ['gone', 'local'], 'env-home'), ['local', 'env-home'])
+  assert.equal(toggleHost(data, ['gone', 'local'], 'local'), null)
+})
+
+test('hosts have names even when Orca gives this computer none or two of them share one', async () => {
+  assert.deepEqual(hostNames({ hosts: [{ id: 'local', name: 'local' }, home] }), {
+    local: 'Cet ordinateur',
+    'env-home': 'MyHome'
+  })
+  assert.deepEqual(
+    hostNames({
+      hosts: [
+        { id: 'local', name: 'MyHome' },
+        { id: 'aaaa-111111', name: 'MyHome' },
+        { id: 'aaaa-222222', name: 'MyHome' }
+      ]
+    }),
+    { local: 'MyHome', 'aaaa-111111': 'MyHome (111111)', 'aaaa-222222': 'MyHome (222222)' }
+  )
+  await inLanguage('en', () =>
+    assert.equal(hostNames({ hosts: [{ id: 'local', name: 'local' }] }).local, 'This computer')
+  )
+})
+
+test('host names appear once a remote host is read, and bots of one name are told apart by host', () => {
+  assert.equal(buildView(sample, chosen).hostNames, null)
+  assert.ok(buildView(sample, chosen).bots.every((chip) => chip.host === null && !chip.shared))
+  // a paired server that is not selected adds no badge
+  const localOnly = multi({ selectedHosts: ['local'], items: [item({ number: 1, bot: 'CEO' })] })
+  assert.equal(buildView(localOnly, chosen).hostNames, null)
+
+  const view = buildView(multi(), chosen)
+  assert.deepEqual(view.hostNames, { local: 'SRP', 'env-home': 'MyHome' })
+  assert.deepEqual(
+    view.bots.map((chip) => [chip.name, chip.host, chip.shared, chip.remote, chip.avatar !== null]),
+    [
+      ['CEO', 'MyHome', true, true, false],
+      ['CEO', 'SRP', true, false, true],
+      ['QA', 'MyHome', false, true, false]
+    ]
+  )
+  const keysFor = (hostId: string, bot: string) =>
+    buildView(multi(), { ...chosen, bot: JSON.stringify([hostId, bot]) }).groups.flatMap((group) =>
+      group.rows.map((row) => row.key)
+    )
+  assert.deepEqual(keysFor('env-home', 'CEO'), ['env-home:1'])
+  assert.deepEqual(keysFor('local', 'CEO'), ['1'])
+  const headline = (hostId: string, bot: string) =>
+    buildView(multi(), { ...chosen, bot: JSON.stringify([hostId, bot]) }).headline
+  assert.equal(headline('env-home', 'CEO'), "CEO · MyHome : 1 carte t'attend")
+  assert.equal(headline('env-home', 'QA'), "QA : 1 carte t'attend")
+})
+
+test('a bot without a mascot gets two letters, whatever its name is made of', () => {
+  assert.deepEqual(['CEO', 'Bot Father', 'QA, PR 담당', '기획자', '🚀 Rocket', 'x', '  '].map(initials), [
+    'CE',
+    'BF',
+    'QP',
+    '기획',
+    'RO',
+    'X',
+    ''
+  ])
+})
+
+test('the host and chat-first strings exist in both languages, the French ones in the polite form', async () => {
+  const texts = () => {
+    const { panel, remoteReadOnly, unknownHost } = t()
+    return [
+      panel.chooseHosts,
+      panel.thisComputer,
+      panel.onHost('CEO', 'H'),
+      panel.hostShow('H'),
+      panel.hostHide('H'),
+      panel.hostLast,
+      panel.hostReading,
+      panel.hostUnreachable('why'),
+      panel.hostUnreachable(null),
+      panel.hostsUpdating,
+      panel.hostsFailed,
+      panel.itemOn('H'),
+      panel.itemOnRemote('H'),
+      panel.readOnly,
+      panel.deliveryOnly,
+      panel.openingChat,
+      panel.replyTip('Yes', 'CEO'),
+      panel.keys.send,
+      remoteReadOnly,
+      unknownHost
+    ]
+  }
+  const french = texts()
+  let english: string[] = []
+  await inLanguage('en', () => {
+    english = texts()
+    assert.match(t().panel.deliveryOnly, /push, PR, merge.*Open chat or the Orca item/)
+    assert.match(t().remoteReadOnly, /read-only.*Open chat/)
+  })
+  assert.ok([...french, ...english].every((text) => text.trim().length > 0))
+  // only the bot and host pair reads the same in both
+  assert.deepEqual(
+    french.filter((text, at) => text === english[at]),
+    ['CEO · H']
+  )
+  assert.ok(french.every((text) => !/(?<!\p{L})(?:tu|toi|ton|ta|tes|ouvre|sélectionne)(?!\p{L})/iu.test(text)))
+  assert.match(t().panel.deliveryOnly, /push, PR, merge.*ouvrez le chat/)
+  assert.match(t().remoteReadOnly, /lecture seule.*Ouvrez le chat/)
 })

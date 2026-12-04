@@ -158,6 +158,21 @@ const en = {
     title: 'Bot Inbox',
     filterByBot: 'Filter by bot',
     all: 'All',
+    chooseHosts: 'Orca hosts shown',
+    thisComputer: 'This computer',
+    onHost: (bot: string, host: string) => `${bot} · ${host}`,
+    hostShow: (host: string) => `Show the items of ${host}`,
+    hostHide: (host: string) => `Hide the items of ${host}`,
+    hostLast: 'At least one host stays selected.',
+    hostReading: 'Not read yet',
+    hostUnreachable: (reason: string | null) => `Could not be read${reason ? `: ${reason}` : ''}`,
+    hostsUpdating: 'Updating the hosts shown…',
+    hostsFailed: 'Could not change the hosts shown',
+    itemOn: (host: string) => `On ${host}`,
+    itemOnRemote: (host: string) => `On ${host}, read-only here`,
+    readOnly: 'Read-only',
+    deliveryOnly:
+      'Sent as a chat message only. Official owner approval (push, PR, merge) goes through Open chat or the Orca item.',
     botTitle: (bot: string, needsYou: number, open: number) =>
       `${bot}: ${needsYou ? `${needsYou} ${plural(needsYou, 'needs', 'need')} you, ` : ''}${open} open`,
     botLabel: (bot: string, needsYou: number) =>
@@ -181,6 +196,7 @@ const en = {
     sending: 'Sending…',
     openChatOf: (bot: string) => `Open ${bot}'s chat`,
     openChat: 'Open chat',
+    openingChat: 'Opening…',
     sentTo: (bot: string) =>
       `Delivered to ${bot}. Waiting for Orca item status to update — check in Open chat if it stays in Needs you.`,
     deliveredPending: (bot: string, time: string) =>
@@ -212,8 +228,8 @@ const en = {
     undo: 'Undo',
     sendingNow: 'Sending',
     sentShort: (bot: string) => `Sent to ${bot}`,
-    replyTip: (reply: string, bot: string) => `Reply "${reply}" to ${bot}`,
-    replyLabel: (reply: string, bot: string) => `Reply ${reply} to ${bot}`,
+    replyTip: (reply: string, bot: string) => `Reply "${reply}" to ${bot} (chat message only, not an Orca approval)`,
+    replyLabel: (reply: string, bot: string) => `Reply ${reply} to ${bot}, chat message only`,
     snoozeTomorrowKey: 'Snooze until tomorrow, 9 AM (R)',
     snoozeTomorrow: 'Snooze until tomorrow, 9 AM',
     quickSent: (reply: string, bot: string, number: number) =>
@@ -235,7 +251,7 @@ const en = {
     keysTitle: 'Keyboard shortcuts',
     keys: {
       move: 'next, previous item',
-      send: 'send the recommended answer',
+      send: 'send the recommended answer, or expand a remote item',
       fold: 'expand, collapse',
       snooze: 'snooze until tomorrow, 9 AM',
       chat: "open the bot's chat",
@@ -326,11 +342,11 @@ const fr: Strings = {
   sendFailedOpenChat: (cause) =>
     `Impossible de transmettre la réponse (${cause}). Ouvre le chat pour répondre directement dans Orca.`,
   invalidItemNumber: 'Numéro de carte invalide',
-  remoteReadOnly: 'Les cartes distantes sont en lecture seule ici. Ouvre le chat pour répondre directement au bot.',
+  remoteReadOnly: 'Les cartes distantes sont en lecture seule ici. Ouvrez le chat pour répondre directement au bot.',
   answerInFlight: 'Une réponse à cette carte est déjà en cours d’envoi.',
   hostLabel: (name) => `Serveur ${name}`,
   unreachableHost: 'Orca n’a pas pu se connecter à ce serveur.',
-  unknownHost: 'Sélectionne un serveur Orca enregistré.',
+  unknownHost: 'Sélectionnez un serveur Orca enregistré.',
   discoveryFailed: (cause) => `Impossible d’actualiser la liste des serveurs Orca (${cause}).`,
   invalidList: 'Orca a renvoyé une liste d’environnements invalide.',
   invalidOption: 'Orca a renvoyé une valeur d’option de commande invalide.',
@@ -362,6 +378,21 @@ const fr: Strings = {
     title: 'Bot Inbox',
     filterByBot: 'Filtrer par bot',
     all: 'Tous',
+    chooseHosts: 'Hôtes Orca affichés',
+    thisComputer: 'Cet ordinateur',
+    onHost: (bot, host) => `${bot} · ${host}`,
+    hostShow: (host) => `Afficher les cartes de ${host}`,
+    hostHide: (host) => `Masquer les cartes de ${host}`,
+    hostLast: 'Au moins un hôte reste sélectionné.',
+    hostReading: 'Pas encore lu',
+    hostUnreachable: (reason) => `Lecture impossible${reason ? ` : ${reason}` : ''}`,
+    hostsUpdating: 'Mise à jour des hôtes affichés…',
+    hostsFailed: 'Impossible de changer les hôtes affichés',
+    itemOn: (host) => `Sur ${host}`,
+    itemOnRemote: (host) => `Sur ${host}, en lecture seule ici`,
+    readOnly: 'Lecture seule',
+    deliveryOnly:
+      'Simple message dans le chat. Pour une approbation officielle (push, PR, merge), ouvrez le chat ou la carte dans Orca.',
     botTitle: (bot, needsYou, open) => `${bot} : ${needsYou ? `${needsYou} t'attendent, ` : ''}${open} ouvertes`,
     botLabel: (bot, needsYou) => `${bot}${needsYou ? `, ${needsYou} t'attendent` : ''}`,
     linkedPrs: 'Pull requests liées',
@@ -383,6 +414,7 @@ const fr: Strings = {
     sending: 'Envoi…',
     openChatOf: (bot) => `Ouvrir le chat de ${bot}`,
     openChat: 'Ouvrir le chat',
+    openingChat: 'Ouverture…',
     sentTo: (bot) =>
       `Transmise à ${bot}. En attente de mise à jour du statut dans Orca — ouvre le chat si la carte reste en Besoin de toi.`,
     deliveredPending: (bot, time) =>
@@ -414,8 +446,8 @@ const fr: Strings = {
     undo: 'Annuler',
     sendingNow: 'Envoi en cours',
     sentShort: (bot) => `Envoyée à ${bot}`,
-    replyTip: (reply, bot) => `Répondre « ${reply} » à ${bot}`,
-    replyLabel: (reply, bot) => `Répondre ${reply} à ${bot}`,
+    replyTip: (reply, bot) => `Répondre « ${reply} » à ${bot} (simple message, pas une approbation Orca)`,
+    replyLabel: (reply, bot) => `Répondre ${reply} à ${bot}, simple message dans le chat`,
     snoozeTomorrowKey: 'Reporter à demain, 9 h (R)',
     snoozeTomorrow: 'Reporter à demain, 9 h',
     quickSent: (reply, bot, number) =>
@@ -437,7 +469,7 @@ const fr: Strings = {
     keysTitle: 'Raccourcis clavier',
     keys: {
       move: 'carte suivante, précédente',
-      send: 'envoyer la réponse conseillée',
+      send: 'envoyer la réponse conseillée, ou déplier une carte distante',
       fold: 'déplier, replier',
       snooze: 'reporter à demain, 9 h',
       chat: 'ouvrir le chat du bot',

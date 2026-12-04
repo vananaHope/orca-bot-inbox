@@ -8,8 +8,11 @@ import { plainText } from '../detail'
 import { parseInline, parseMarkdown, type Inline } from './markdown'
 import {
   askOf,
+  botLabel,
   buildView,
   DEFAULT_OPEN,
+  hostChips,
+  initials,
   isDetailFresh,
   readSeen,
   seedSeen,
@@ -20,9 +23,11 @@ import {
   pruneStaleDetails,
   prSummary,
   snoozeChoices,
+  toggleHost,
   type BotChip,
   type GroupKey,
-  type GroupView
+  type GroupView,
+  type HostChip
 } from './view'
 
 const REFRESH_EVERY_MS = 3 * 60_000
@@ -53,6 +58,13 @@ const PATHS = {
   ],
   clock: ['M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18Z', 'M12 7v5l3 2'],
   check: ['M20 6 9 17l-5-5'],
+  monitor: ['M4 3h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Z', 'M8 21h8', 'M12 17v4'],
+  server: [
+    'M4 2h16a2 2 0 0 1 2 2v4a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2Z',
+    'M4 14h16a2 2 0 0 1 2 2v4a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-4a2 2 0 0 1 2-2Z',
+    'M6 6h.01',
+    'M6 18h.01'
+  ],
   external: ['M15 3h6v6', 'M10 14 21 3', 'M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6']
 } as const
 
@@ -102,7 +114,7 @@ function StatusRing({ status }: { status: GroupKey }) {
   </svg>`
 }
 
-function Avatar({ name, src, size }: { name: string; src: string | null; size: number }) {
+function Avatar({ name, src, size, remote }: { name: string; src: string | null; size: number; remote: boolean }) {
   if (src)
     return html`<img
       class="avatar"
@@ -112,14 +124,71 @@ function Avatar({ name, src, size }: { name: string; src: string | null; size: n
       height=${size}
       style=${`width:${size}px;height:${size}px`}
     />`
-  const initials = name
-    .split(/\s+/)
-    .map((word) => word[0])
-    .join('')
-    .slice(0, 2)
-    .toUpperCase()
-  return html`<span class="avatar fallback" style=${`width:${size}px;height:${size}px`} aria-hidden="true"
-    >${initials}</span
+  return html`<span
+    class=${`avatar fallback${remote ? ' remote' : ''}`}
+    style=${`width:${size}px;height:${size}px`}
+    aria-hidden="true"
+    >${initials(name)}</span
+  >`
+}
+
+/** The hosts the panel reads, once a remote server is paired: each press adds one or takes one away. */
+function HostStrip({
+  hosts,
+  updating,
+  onToggle
+}: {
+  hosts: HostChip[]
+  updating: boolean
+  onToggle: (id: string) => void
+}) {
+  if (!hosts.length) return null
+  const strings = t().panel
+  return html`<div class="hosts" role="group" aria-label=${strings.chooseHosts} aria-busy=${updating}>
+    ${hosts.map((host) => {
+      const status =
+        host.state === 'failed'
+          ? strings.hostUnreachable(host.reason)
+          : host.state === 'partial'
+            ? strings.partial
+            : host.state === 'reading'
+              ? strings.hostReading
+              : null
+      const hint = host.last
+        ? strings.hostLast
+        : host.selected
+          ? strings.hostHide(host.name)
+          : strings.hostShow(host.name)
+      return html`<button
+        class=${`host ${host.state}`}
+        key=${host.id}
+        data-host=${host.id}
+        aria-pressed=${host.selected}
+        aria-disabled=${host.last}
+        aria-label=${status ? `${host.name}, ${status}` : host.name}
+        title=${[status, hint].filter(Boolean).join('\n')}
+        onClick=${() => onToggle(host.id)}
+      >
+        <${Icon} name=${host.remote ? 'server' : 'monitor'} size=${12} />
+        <span class="truncate">${host.name}</span>
+        ${host.state === 'failed' || host.state === 'partial' ? html`<span class="host-flag" aria-hidden="true">!</span>` : null}
+      </button>`
+    })}
+    ${
+      updating
+        ? html`<span class="hosts-note" role="status"
+            ><${Icon} name="refresh" size=${11} spin=${true} />${strings.hostsUpdating}</span
+          >`
+        : null
+    }
+  </div>`
+}
+
+/** Which host an item or a bot lives on, shown only once there is more than this computer to tell apart. */
+function HostBadge({ name, remote }: { name: string; remote: boolean }) {
+  const strings = t().panel
+  return html`<span class="host-badge truncate" title=${remote ? strings.itemOnRemote(name) : strings.itemOn(name)}
+    >${name}</span
   >`
 }
 
@@ -138,13 +207,14 @@ function BotStrip({
     ${bots.map(
       (bot) =>
         html`<button
-          class="bot"
+          class=${`bot${bot.shared ? ' shared' : ''}`}
           aria-pressed=${current === bot.key}
-          title=${strings.botTitle(bot.name, bot.needsYou, bot.open)}
-          aria-label=${strings.botLabel(bot.name, bot.needsYou)}
+          title=${strings.botTitle(bot.host ? strings.onHost(bot.name, bot.host) : bot.name, bot.needsYou, bot.open)}
+          aria-label=${strings.botLabel(bot.host ? strings.onHost(bot.name, bot.host) : bot.name, bot.needsYou)}
           onClick=${() => onPick(current === bot.key ? null : bot.key)}
         >
-          <${Avatar} name=${bot.name} src=${bot.avatar} size=${26} />
+          <${Avatar} name=${bot.name} src=${bot.avatar} size=${26} remote=${bot.remote} />
+          ${bot.shared ? html`<span class="bot-host truncate" aria-hidden="true">${bot.host}</span>` : null}
           ${bot.needsYou ? html`<span class="count" aria-hidden="true">${bot.needsYou}</span>` : null}
         </button>`
     )}
@@ -338,7 +408,9 @@ const dayLabel = (at: number) => t().dayLabel(at)
 
 function Detail({
   item,
+  hostName,
   state,
+  opening,
   onOpenChat,
   onRefreshDetail,
   openNote,
@@ -347,7 +419,9 @@ function Detail({
   folds = []
 }: {
   item: BotItem
+  hostName: string | null
   state: DetailState | undefined
+  opening: boolean
   onOpenChat: () => void
   onRefreshDetail: () => void
   openNote: { text: string; error: boolean } | null
@@ -389,8 +463,9 @@ function Detail({
   const replyOf = (index: number) => (typed[index]?.trim() ? typed[index]!.trim() : (picked[index] ?? ''))
   // the panel delivers a handoff for the displayed question; Orca's own chat stays one press away
   const deliveredPending = item.status === 'needs_you' && item.answeredAt !== null
+  const remote = item.hostId !== 'local'
   const canAnswer =
-    item.hostId === 'local' &&
+    !remote &&
     item.status === 'needs_you' &&
     detailFresh &&
     decisions.length > 0 &&
@@ -431,41 +506,57 @@ function Detail({
     }
   }
   const single = decisions.length === 1 && replyOf(0) && !typed[0]?.trim() ? replyOf(0) : null
+  // a message in the chat, never the owner's approval in Orca: it says so right under the button
   const submit = canAnswer
-    ? html`<button class="answer" disabled=${!ready || sending === 'sending'} onClick=${() => void send()}>
-        ${sending === 'sending' ? strings.sending : strings.send(single)}
-      </button>`
+    ? html`<div class="submit">
+        <button class="send-answer" disabled=${!ready || sending === 'sending'} onClick=${() => void send()}>
+          <span class="truncate">${sending === 'sending' ? strings.sending : strings.send(single)}</span>
+        </button>
+        <p class="note muted delivery-only">${strings.deliveryOnly}</p>
+      </div>`
     : null
   const chat =
     item.chatId || item.bot
-      ? html`<button class="quiet" onClick=${onOpenChat} aria-label=${strings.openChatOf(item.bot)}>
-          <span>${strings.openChat}</span><${Icon} name="external" size=${11} />
+      ? html`<button
+          class="open-chat"
+          onClick=${onOpenChat}
+          aria-busy=${opening}
+          aria-label=${strings.openChatOf(hostName ? strings.onHost(item.bot, hostName) : item.bot)}
+        >
+          <span class="truncate">${opening ? strings.openingChat : strings.openChat}</span
+          ><${Icon} name="external" size=${12} />
         </button>`
       : null
   // setting aside is for what waits on you: a card the bot holds is not yours to postpone
   const snoozable = item.status === 'needs_you' || isSnoozed(item, now)
-  const actions = html`<div class="actions">${submit}${chat}${!snoozable ? null : later}</div>`
-  const sentNote =
-    item.hostId !== 'local' && item.status === 'needs_you'
-      ? html`<p class="note">${t().remoteReadOnly}</p>`
-      : sendNote
-        ? html`<p class="note error" role="alert">${sendNote}</p>`
-        : sending === 'sent'
-          ? html`<p class="sent" role="status"><${Icon} name="check" size=${12} />${strings.sentTo(item.bot)}</p>`
-          : deliveredPending
-            ? html`<p class="sent" role="status">
-                <${Icon} name="check" size=${12} />${strings.deliveredPending(item.bot, t().time(item.answeredAt!))}
-              </p>`
-            : null
+  // Open chat comes first, above the question: every item can be settled there, a remote one only there
+  const actions = html`<div class="actions">${chat}${!snoozable ? null : later}</div>
+    ${openNote ? html`<p class=${openNote.error ? 'note error' : 'note muted'} role="status">${openNote.text}</p>` : null}
+    ${remote && item.status === 'needs_you' ? html`<p class="note remote-note">${t().remoteReadOnly}</p>` : null}`
+  const badges = html`${hostName ? html`<${HostBadge} name=${hostName} remote=${remote} />` : null}${
+    remote ? html`<span class="read-only">${strings.readOnly}</span>` : null
+  }`
+  const header = html`<p class="who">
+    <span class=${`dot ${item.status}`}></span><strong>${item.bot}</strong> ${waitLine(item)}${badges}
+  </p>`
+  const sentNote = sendNote
+    ? html`<p class="note error" role="alert">${sendNote}</p>`
+    : sending === 'sent'
+      ? html`<p class="sent" role="status"><${Icon} name="check" size=${12} />${strings.sentTo(item.bot)}</p>`
+      : deliveredPending
+        ? html`<p class="sent" role="status">
+            <${Icon} name="check" size=${12} />${strings.deliveredPending(item.bot, t().time(item.answeredAt!))}
+          </p>`
+        : null
   if (!state || state.status === 'loading')
     return html`<div class="detail">
+      ${header}${actions}
       <div class="skeleton small" role="status" aria-label=${strings.loadingItem}></div>
-      ${actions}
     </div>`
   if (state.status === 'failed')
     return html`<div class="detail">
+      ${header}${actions}
       <p class="note error" role="alert">${strings.unreadableContent(state.reason)}</p>
-      ${actions}
     </div>`
   const { detail } = state
   const asks = detail.decisions.length > 0
@@ -475,7 +566,7 @@ function Detail({
   const history = historyAll ? detail.history : detail.history.slice(0, HISTORY_SHOWN)
   return html`<div class="detail">
     <section class="decision" aria-label=${asks ? strings.botAsks : strings.itemStands}>
-      <p class="who"><span class=${`dot ${item.status}`}></span><strong>${item.bot}</strong> ${waitLine(item)}</p>
+      ${header}${actions}
       ${
         asks
           ? detail.decisions.map(
@@ -533,7 +624,7 @@ function Detail({
                             if (event.key === 'Enter' && ready) void send()
                           }}
                         />`
-                      : decision.replies.length
+                      : remote || decision.replies.length
                         ? null
                         : html`<p class="free muted">${strings.freeAnswer}</p>`
                   }
@@ -544,16 +635,7 @@ function Detail({
             : null
       }
       ${detail.moreDecisions ? html`<p class="muted small">${strings.moreQuestions(detail.moreDecisions)}</p>` : null}
-      ${
-        asks
-          ? html`${actions} ${sentNote}
-            ${
-              openNote
-                ? html`<p class=${openNote.error ? 'note error' : 'note muted'} role="status">${openNote.text}</p>`
-                : null
-            }`
-          : null
-      }
+      ${submit}${sentNote}
     </section>
     ${
       detail.explanation
@@ -568,15 +650,6 @@ function Detail({
             }
           </div>`
         : null
-    }
-    ${
-      asks
-        ? null
-        : html`${actions}${sentNote}${
-            openNote
-              ? html`<p class=${openNote.error ? 'note error' : 'note muted'} role="status">${openNote.text}</p>`
-              : null
-          }`
     }
     <${PullRequests} prs=${item.prs} />
     ${
@@ -624,6 +697,8 @@ function Detail({
 
 function Row({
   item,
+  hostName,
+  opening,
   avatar,
   now,
   showBot,
@@ -643,6 +718,8 @@ function Row({
   onUndo
 }: {
   item: BotItem
+  hostName: string | null
+  opening: boolean
   avatar: string | null
   now: number
   showBot: boolean
@@ -661,25 +738,34 @@ function Row({
   onQuick: () => void
   onUndo: () => void
 }) {
-  // what waits on you gets a bar under the row, shown on hover or keyboard focus: one card moves at a time
+  // every folded row offers its chat first, on hover or keyboard focus; what waits on you adds its triage
   const triage = !expanded && item.status === 'needs_you' && !isSnoozed(item, now)
   const ask = askOf(item)
   // the pull request that most needs a look stands for all of them on the row
   const lead = [...item.prs].sort((a, b) => prSummary(a).rank - prSummary(b).rank)[0]
   const leadSummary = lead ? prSummary(lead) : null
   const strings = t().panel
+  const remote = item.hostId !== 'local'
+  const quickReply = triage && !remote ? item.quickReply : null
+  const chatLabel = strings.openChatOf(hostName ? strings.onHost(item.bot, hostName) : item.bot)
+  const line =
+    showBot || ask
+      ? html`<span class="ask clamp1"
+          >${showBot ? html`<span class="by">${item.bot}</span>` : null}${showBot && ask ? ' · ' : ''}${ask ?? ''}</span
+        >`
+      : null
   return html`<li
     id=${`item-${item.key}`}
-    class=${[expanded ? 'expanded' : triage ? 'triage' : '', selected ? 'selected' : ''].join(' ').trim()}
+    class=${[expanded ? 'expanded' : 'acts', quickReply ? 'three' : '', selected ? 'selected' : ''].filter(Boolean).join(' ')}
   >
     <button
       class="item"
       data-number=${item.key}
       aria-expanded=${expanded}
-      title=${`${item.number} ${item.title}${ask ? `\n${ask}` : ''}`}
+      title=${`${item.number} ${item.title}${hostName ? `\n${strings.onHost(item.bot, hostName)}` : ''}${ask ? `\n${ask}` : ''}`}
       onClick=${onToggle}
     >
-      <${Avatar} name=${item.bot} src=${avatar} size=${28} />
+      <${Avatar} name=${item.bot} src=${avatar} size=${28} remote=${remote} />
       <span class="text">
         <span class=${`title ${expanded ? '' : 'clamp1'}`}
           >${fresh ? html`<span class="fresh" title=${strings.newSince}><span class="visually-hidden">${strings.newPrefix}</span></span>` : null}<span
@@ -688,11 +774,11 @@ function Row({
           >${item.title}</span
         >
         ${
-          !expanded && (showBot || ask)
-            ? html`<span class="ask clamp1"
-                >${showBot ? html`<span class="by">${item.bot}</span>` : null}${showBot && ask ? ' · ' : ''}${ask ?? ''}</span
-              >`
-            : null
+          expanded
+            ? null
+            : hostName
+              ? html`<span class="meta"><${HostBadge} name=${hostName} remote=${remote} />${line}</span>`
+              : line
         }
       </span>
       <span class="side">
@@ -726,61 +812,87 @@ function Row({
       </span>
     </button>
     ${
-      triage
-        ? html`<div class=${`quickbar${quick ? ' active' : ''}`}>
+      expanded
+        ? null
+        : html`<div class=${`quickbar${(triage && quick) || opening ? ' active' : ''}`}>
             ${
-              quick === 'pending'
+              item.chatId || item.bot
                 ? html`<button
-                    class="icon-button small undo"
-                    onClick=${onUndo}
-                    title=${strings.undoTitle(item.quickReply?.label ?? '')}
-                    aria-label=${strings.undoLabel(item.quickReply?.label ?? '')}
+                    class="icon-button small chat"
+                    onClick=${onOpenChat}
+                    aria-busy=${opening}
+                    title=${`${chatLabel} (C)`}
+                    aria-label=${chatLabel}
                   >
-                    ${strings.undo}
+                    <${Icon} name=${opening ? 'refresh' : 'external'} size=${13} spin=${opening} />
                   </button>`
-                : quick === 'sending'
-                  ? html`<span class="quick-note" role="status" aria-label=${strings.sendingNow}>…</span>`
-                  : quick === 'sent' || item.answeredAt !== null
-                    ? html`<span
-                        class="quick-note sent"
-                        role="status"
-                        title=${
-                          item.answeredAt !== null
-                            ? strings.deliveredPending(item.bot, t().time(item.answeredAt))
-                            : strings.sentTo(item.bot)
-                        }
-                        aria-label=${strings.sentShort(item.bot)}
-                        ><${Icon} name="check" size=${14}
-                      /></span>`
-                    : html`${
-                          quick
-                            ? html`<span
-                                class="quick-note error"
-                                role="alert"
-                                title=${(quick as { error: string }).error}
-                                >!</span
-                              >`
-                            : item.hostId === 'local' && item.quickReply
-                              ? html`<button
-                                  class="icon-button small send"
-                                  onClick=${onQuick}
-                                  data-tip=${strings.replyTip(item.quickReply.label, item.bot)}
-                                  aria-label=${strings.replyLabel(item.quickReply.label, item.bot)}
-                                >
-                                  <${Icon} name="check" size=${14} />
-                                </button>`
-                              : null
-                        }
-                        <button
-                          class="icon-button small"
-                          onClick=${() => onSnooze(snoozeChoices(Date.now())[0]!.until)}
-                          title=${strings.snoozeTomorrowKey}
-                          aria-label=${strings.snoozeTomorrow}
-                        >
-                          <${Icon} name="clock" size=${14} />
-                        </button>`
+                : null
+            }
+            ${
+              !triage
+                ? null
+                : quick === 'pending'
+                  ? html`<button
+                      class="icon-button small undo"
+                      onClick=${onUndo}
+                      title=${strings.undoTitle(item.quickReply?.label ?? '')}
+                      aria-label=${strings.undoLabel(item.quickReply?.label ?? '')}
+                    >
+                      ${strings.undo}
+                    </button>`
+                  : quick === 'sending'
+                    ? html`<span class="quick-note" role="status" aria-label=${strings.sendingNow}>…</span>`
+                    : quick === 'sent' || item.answeredAt !== null
+                      ? html`<span
+                          class="quick-note sent"
+                          role="status"
+                          title=${
+                            item.answeredAt !== null
+                              ? strings.deliveredPending(item.bot, t().time(item.answeredAt))
+                              : strings.sentTo(item.bot)
+                          }
+                          aria-label=${strings.sentShort(item.bot)}
+                          ><${Icon} name="check" size=${14}
+                        /></span>`
+                      : html`${
+                            quick
+                              ? html`<span
+                                  class="quick-note error"
+                                  role="alert"
+                                  title=${(quick as { error: string }).error}
+                                  >!</span
+                                >`
+                              : quickReply
+                                ? html`<button
+                                    class="icon-button small send"
+                                    onClick=${onQuick}
+                                    data-tip=${strings.replyTip(quickReply.label, item.bot)}
+                                    aria-label=${strings.replyLabel(quickReply.label, item.bot)}
+                                  >
+                                    <${Icon} name="check" size=${14} />
+                                  </button>`
+                                : null
+                          }
+                          <button
+                            class="icon-button small"
+                            onClick=${() => onSnooze(snoozeChoices(Date.now())[0]!.until)}
+                            title=${strings.snoozeTomorrowKey}
+                            aria-label=${strings.snoozeTomorrow}
+                          >
+                            <${Icon} name="clock" size=${14} />
+                          </button>`
             }
           </div>`
+    }
+    ${
+      // a chat opened from the folded row has no detail to say why it failed
+      !expanded && openNote
+        ? html`<p
+            class=${`row-note note ${openNote.error ? 'error' : 'muted'}`}
+            role=${openNote.error ? 'alert' : 'status'}
+          >
+            ${openNote.text}
+          </p>`
         : null
     }
     ${
@@ -788,6 +900,8 @@ function Row({
         ? html`<${Detail}
             key=${folds?.seq ?? 0}
             item=${item}
+            hostName=${hostName}
+            opening=${opening}
             state=${detail}
             onOpenChat=${onOpenChat}
             onRefreshDetail=${onRefreshDetail}
@@ -805,6 +919,8 @@ function Row({
 type QuickState = 'pending' | 'sending' | 'sent' | { error: string }
 
 type RowActions = {
+  opening: (item: BotItem) => boolean
+  hostName: (item: BotItem) => string | null
   fresh: (item: BotItem) => boolean
   quick: (item: BotItem) => QuickState | undefined
   onQuick: (item: BotItem) => void
@@ -850,6 +966,8 @@ function Group({
                   html`<${Row}
                     key=${item.key}
                     item=${item}
+                    hostName=${actions.hostName(item)}
+                    opening=${actions.opening(item)}
                     avatar=${item.hostId === 'local' ? (board.avatars[item.bot] ?? null) : null}
                     now=${Date.now()}
                     showBot=${showBot}
@@ -1049,8 +1167,14 @@ export function App() {
     await loadDetail(item)
   }
 
+  // a remote server can take seconds to answer: one request per item, and its button says it is under way
+  const [opening, setOpening] = useState<string[]>([])
+  const openingNow = useRef(new Set<string>())
   async function openChat(item: BotItem): Promise<void> {
-    if (!item.chatId && !item.bot) return
+    if ((!item.chatId && !item.bot) || openingNow.current.has(item.key)) return
+    openingNow.current.add(item.key)
+    setOpening([...openingNow.current])
+    setOpenNote(null)
     try {
       const answer = await orca.plugin.request('chat.open', { hostId: item.hostId, chatId: item.chatId, bot: item.bot })
       setOpenNote(
@@ -1066,6 +1190,40 @@ export function App() {
         text: failure instanceof Error ? failure.message : String(failure),
         error: true
       })
+    } finally {
+      openingNow.current.delete(item.key)
+      setOpening([...openingNow.current])
+    }
+  }
+
+  // the chips show the selection asked for at once; only the latest request may put a board on screen
+  const [wantedHosts, setWantedHosts] = useState<string[] | null>(null)
+  const [hostError, setHostError] = useState<string | null>(null)
+  const wanted = useRef<string[] | null>(null)
+  const hostRequest = useRef(0)
+  async function pickHost(id: string): Promise<void> {
+    if (!board) return
+    const next = toggleHost(board, wanted.current ?? board.selectedHosts, id)
+    if (!next) return say(t().panel.hostLast)
+    const request = ++hostRequest.current
+    const want = (hosts: string[] | null) => {
+      wanted.current = hosts
+      setWantedHosts(hosts)
+    }
+    want(next)
+    setHostError(null)
+    try {
+      const answer = await orca.plugin.request('hosts.select', { hostIds: next }, { timeoutMs: 45_000 })
+      if (request !== hostRequest.current) return
+      want(null)
+      setBoard(answer)
+      setError(null)
+    } catch (failure) {
+      if (request !== hostRequest.current) return
+      want(null)
+      setHostError(failure instanceof Error ? failure.message : String(failure))
+      // the worker may have kept this selection or an earlier one: show what it really reads
+      void refresh(FIRST_READ_RETRIES)
     }
   }
 
@@ -1164,6 +1322,8 @@ export function App() {
       if (event.metaKey || event.ctrlKey || event.altKey || target.closest('input, textarea, select, [role="menu"]'))
         return
       const rows = [...document.querySelectorAll<HTMLButtonElement>('button.item[data-number]')]
+      // Enter on a row's own button presses that button: it never sends the reply instead
+      const onRow = target.closest('button.item') !== null
       const own = target.closest('li')?.querySelector<HTMLButtonElement>('button.item[data-number]')
       const at = own ? rows.indexOf(own) : -1
       const { board: current, expanded: open, selected: picked } = latest.current
@@ -1184,6 +1344,7 @@ export function App() {
       else if (!item) return
       else if (
         key === 'Enter' &&
+        onRow &&
         item.hostId === 'local' &&
         !event.repeat &&
         picked === item.key &&
@@ -1240,12 +1401,18 @@ export function App() {
   }
 
   const discoveryError = board.selectedHosts.some((id) => id !== 'local') ? board.discoveryError : undefined
+  const hostNames = view.hostNames
+  const failureLabel = (failure: Board['failures'][number]) => {
+    const host = hostNames?.[failure.hostId]
+    if (failure.wholeHost) return t().hostLabel(host ?? failure.bot)
+    return host ? strings.onHost(host, failure.bot) : failure.bot
+  }
   const fresh = board.items.filter(isFresh)
   return html`<main>
     <div class="header">
       <div style="flex:1;min-width:0">
         <p class="headline">
-          ${view.headline ?? (view.bot ? strings.nothingFor(view.bots.find((chip) => chip.key === view.bot)!.name) : strings.nothing)}
+          ${view.headline ?? (view.bot ? strings.nothingFor(botLabel(view.bots.find((chip) => chip.key === view.bot)!)) : strings.nothing)}
         </p>
         <p class="since">
           ${fresh.length ? html`<strong class="fresh-count">${strings.unread(fresh.length)}</strong>${view.since ? ' · ' : ''}` : null}${view.since ? (fresh.length ? view.since.charAt(0).toLowerCase() + view.since.slice(1) : view.since) : fresh.length ? null : strings.carryOn}
@@ -1281,12 +1448,18 @@ export function App() {
         : null
     }
     <p class="announce" role="status" aria-live="polite">${announce ?? ''}</p>
+    <${HostStrip}
+      hosts=${hostChips(board, wantedHosts ?? board.selectedHosts)}
+      updating=${wantedHosts !== null}
+      onToggle=${(id: string) => void pickHost(id)}
+    />
+    ${hostError ? html`<div class="notice danger" role="alert"><strong>${strings.hostsFailed}</strong>${hostError}</div>` : null}
     <${BotStrip} bots=${view.bots} current=${view.bot} onPick=${setBot} />
     ${
       board.failures.length || discoveryError
         ? html`<div class="notice" role="status">
             <strong>${strings.partial}</strong
-            >${discoveryError && html`<div>${discoveryError}</div>`}${board.failures.map((failure) => html`<div>${strings.failure(failure.wholeHost ? t().hostLabel(failure.bot) : failure.bot, failure.reason)}</div>`)}
+            >${discoveryError && !board.failures.some((failure) => failure.reason === discoveryError) ? html`<div>${discoveryError}</div>` : null}${board.failures.map((failure) => html`<div>${strings.failure(failureLabel(failure), failure.reason)}</div>`)}
           </div>`
         : null
     }
@@ -1305,6 +1478,8 @@ export function App() {
                 board=${board}
                 showBot=${view.bot === null}
                 actions=${{
+                  opening: (item: BotItem) => opening.includes(item.key),
+                  hostName: (item: BotItem) => (hostNames ? (hostNames[item.hostId] ?? item.hostName) : null),
                   expanded,
                   details,
                   openNote,
