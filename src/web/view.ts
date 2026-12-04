@@ -25,6 +25,8 @@ export type Choices = {
   olderDays?: number
   /** Groups whose older rows the person unfolded. */
   olderOpen?: GroupKey[]
+  /** What details already read say of each item, by key, for the search to find too. */
+  read?: Record<string, string>
 }
 
 export type BotChip = {
@@ -191,7 +193,7 @@ export function buildView(board: Board, chosen: Choices, now = Date.now()): View
     (i) =>
       (!picked || botKey(i) === picked.key) &&
       (!status || i.status === status) &&
-      (!needle || searchText(i, names?.[i.hostId] ?? i.hostName).includes(needle))
+      (!needle || searchText(i, names?.[i.hostId] ?? i.hostName, board, chosen.read?.[i.key]).includes(needle))
   )
   const shown = filtered.filter((item) => !isSnoozed(item, now))
   const snoozed = filtered
@@ -275,6 +277,34 @@ export function pruneStaleDetails<
     next[key] = entry
   }
   return changed ? next : details
+}
+
+/**
+ * The cached details still worth showing once the board changed: those pruneStaleDetails keeps, less
+ * any preview its row can no longer vouch for (a host or bot that failed, a host left, no preview).
+ */
+export function validDetails<T extends { status: string; detail?: Pick<ItemDetail, 'questionEventId' | 'version'> }>(
+  details: Record<string, T>,
+  board: Pick<Board, 'items' | 'hosts' | 'selectedHosts' | 'failures'>
+): Record<string, T> {
+  const kept = pruneStaleDetails(details, board.items)
+  const byKey = new Map(board.items.map((item) => [item.key, item]))
+  const stale = Object.keys(kept).filter(
+    (key) => kept[key]!.status === 'preview' && !previewDetail(board, byKey.get(key)!)
+  )
+  if (!stale.length) return kept
+  return Object.fromEntries(Object.entries(kept).filter(([key]) => !stale.includes(key)))
+}
+
+/** What a read detail adds to the search of its item: its description, explanation and questions. */
+export function detailText(detail: Pick<ItemDetail, 'description' | 'explanation' | 'decisions'>): string {
+  return [
+    detail.description,
+    detail.explanation,
+    ...detail.decisions.flatMap((d) => [d.question, ...d.replies.map((r) => r.label)])
+  ]
+    .filter(Boolean)
+    .join('\n')
 }
 
 /** What a row says it waits on: the bot's question, else its waits-on note. */
@@ -426,14 +456,23 @@ export function previewDetail(
 /** A search needle as typed: trimmed, lower case, and inner spaces folded, or '' for none. */
 export const searchNeedle = (query: string) => query.trim().replace(/\s+/g, ' ').toLocaleLowerCase()
 
-/** What a search reads of an open item: its title, number, question, waits-on note, description, bot and host. */
-export function searchText(item: BotItem, hostName = item.hostName): string {
+/**
+ * What a search reads of an open item: its title, number, question, waits-on note, bot and host, the
+ * description its row carries while the row can vouch for it, and what a detail already read says.
+ */
+export function searchText(
+  item: BotItem,
+  hostName = item.hostName,
+  board?: Pick<Board, 'hosts' | 'selectedHosts' | 'failures'>,
+  read?: string
+): string {
   return [
     item.number,
     item.title,
     item.question,
     item.waitsOn,
-    item.preview?.description,
+    board && previewDetail(board, item) ? item.preview?.description : null,
+    read,
     ...(item.decisions ?? []).flatMap((d) => [d.question, ...d.replies.map((r) => r.label)]),
     item.bot,
     hostName
@@ -542,6 +581,10 @@ export function isOlder(item: Pick<BotItem, 'lastActivityAt' | 'createdAt'>, old
   return olderDays > 0 && now - (item.lastActivityAt ?? item.createdAt) >= olderDays * 86_400_000
 }
 
+/** When a closed item was closed: its closing time, else, from an Orca that leaves it out, its last activity. */
+export const closedAtOf = (row: { closedAt?: number | null; lastActivityAt?: number }) =>
+  row.closedAt ?? row.lastActivityAt ?? 0
+
 /** One tile at the top of the board: a count of one status, pressed to show only that status. */
 export type KpiTile = { key: ItemStatus | 'closedToday'; label: string; count: number | null; partial: boolean }
 
@@ -551,7 +594,7 @@ export type KpiTile = { key: ItemStatus | 'closedToday'; label: string; count: n
  */
 export function kpiTiles(
   board: Pick<Board, 'counts' | 'items' | 'truncated'>,
-  closed: { items: { lastActivityAt?: number }[]; complete: boolean } | null,
+  closed: { items: { lastActivityAt?: number; closedAt?: number | null }[]; complete: boolean } | null,
   now: number
 ): KpiTile[] {
   const counted = (status: ItemStatus) => board.items.filter((row) => row.status === status).length
@@ -572,7 +615,7 @@ export function kpiTiles(
     {
       key: 'closedToday',
       label: strings.panel.closedToday,
-      count: closed ? closed.items.filter((row) => (row.lastActivityAt ?? 0) >= startOfToday).length : null,
+      count: closed ? closed.items.filter((row) => closedAtOf(row) >= startOfToday).length : null,
       partial: !!closed && !closed.complete
     }
   ]

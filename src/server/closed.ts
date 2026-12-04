@@ -1,4 +1,5 @@
 import { t } from '../i18n.ts'
+import { CLOSED_QUERY_BYTES, queryBytes } from '../items.ts'
 import type { ClosedItem, ClosedItemSummary, ClosedPage, ClosedQuery, HostInfo, InboxItem } from '../protocol.ts'
 import { untilAborted } from './abort.ts'
 import { bridgeClosed, RESPONSE_BYTES, measureBridgePayload } from './bridge.ts'
@@ -10,6 +11,7 @@ export function closedQuery(value: unknown): ClosedQuery {
   if (
     (query !== undefined && typeof query !== 'string') ||
     (hostIds !== undefined && !(Array.isArray(hostIds) && hostIds.every((id) => typeof id === 'string'))) ||
+    (query !== undefined && queryBytes(query) > CLOSED_QUERY_BYTES) ||
     [offset, limit].some((n) => n !== undefined && (!Number.isSafeInteger(n) || n < 0))
   )
     throw new Error(t().invalidClosedQuery)
@@ -78,6 +80,7 @@ export function closedCatalog(
         status: row.status,
         closeNote: row.closeNote?.slice(0, 240) ?? null,
         lastActivityAt: row.lastActivityAt,
+        ...(row.closedAt !== undefined && { closedAt: row.closedAt }),
         version: row.version
       }))
     const done = rows.filter((r) => r.status === 'done').length

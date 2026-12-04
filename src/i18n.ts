@@ -296,7 +296,9 @@ const en = {
     searchPlaceholder: 'Search title, description, bot, host…',
     searchClear: 'Clear search',
     searchNone: (query: string) => `No item matches “${query}”`,
-    searchScope: 'Searched open items and the closed items already loaded.',
+    searchScope:
+      'Searched the open items (title, question, bot, host, and the body of those the list carries or you opened) and the titles and closing notes of the closed items already loaded.',
+    searchTooLong: (bytes: number) => `This search is too long to send: keep it under ${bytes} bytes.`,
     searchClosed: 'Search closed items too',
     searchCount: (count: number) => `${count} ${plural(count, 'match', 'matches')}`,
     closedSection: 'Closed',
@@ -606,7 +608,9 @@ const fr: Strings = {
     searchPlaceholder: 'Titre, description, bot, hôte…',
     searchClear: 'Effacer la recherche',
     searchNone: (query: string) => `Aucune carte ne correspond à « ${query} »`,
-    searchScope: 'Recherche parmi les cartes ouvertes et les cartes fermées déjà chargées.',
+    searchScope:
+      'Recherche dans les cartes ouvertes (titre, question, bot, hôte, et le contenu de celles que la liste apporte ou que vous avez ouvertes) et dans les titres et notes de clôture des cartes fermées déjà chargées.',
+    searchTooLong: (bytes: number) => `Recherche trop longue pour être envoyée : moins de ${bytes} octets.`,
     searchClosed: 'Chercher aussi dans les fermées',
     searchCount: (count: number) => `${count} ${plural(count, 'résultat', 'résultats')}`,
     closedSection: 'Fermées',
@@ -889,7 +893,9 @@ const ko: Strings = {
     searchPlaceholder: '제목·본문·봇·호스트 검색…',
     searchClear: '검색 지우기',
     searchNone: (query: string) => `“${query}”와 일치하는 항목이 없습니다`,
-    searchScope: '열린 항목과 이미 불러온 닫힌 항목에서 찾았습니다.',
+    searchScope:
+      '열린 항목(제목·질문·봇·호스트, 목록에 함께 온 본문이나 열어 본 본문)과 이미 불러온 닫힌 항목의 제목·종료 메모에서 찾았습니다.',
+    searchTooLong: (bytes: number) => `검색어가 너무 길어 보낼 수 없습니다. ${bytes}바이트 이하로 줄여 주세요.`,
     searchClosed: '닫힌 항목에서도 찾기',
     searchCount: (count: number) => `${count}건 일치`,
     closedSection: '닫힌 항목',

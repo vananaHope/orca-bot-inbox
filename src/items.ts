@@ -190,6 +190,10 @@ function decisionsOf(raw: RawItem['question']): NonNullable<BotItem['decisions']
     return [{ question, replies }]
   })
 }
+/** A closed-items search past this many UTF-8 bytes is refused, by the panel before it asks and by the worker. */
+export const CLOSED_QUERY_BYTES = 512
+export const queryBytes = (query: string) => new TextEncoder().encode(query).length
+
 /** A preview past this size stays on the worker side: the detail waits for `item.show` as before. */
 export const PREVIEW_BYTES = 12 * 1024
 
@@ -208,9 +212,13 @@ export function previewOf(bot: string, raw: RawItem): ItemPreview | null {
       (typeof asked.eventId !== 'string' || typeof asked.text !== 'string' || !Array.isArray(asked.decisions)))
   )
     return null
-  const detail = toItemDetail({
-    item: { description: raw.description, question: (asked ?? null) as never }
-  })
+  let detail: ReturnType<typeof toItemDetail>
+  try {
+    detail = toItemDetail({ item: { description: raw.description, question: (asked ?? null) as never } })
+  } catch {
+    // a malformed question (a null decision or reply) costs the row its preview, never the bot its list
+    return null
+  }
   if (!detail.description && !detail.decisions.length) return null
   const preview: ItemPreview = {
     version: raw.version,
@@ -230,6 +238,7 @@ type RawItem = {
   lastEventId?: unknown
   closeNote?: unknown
   lastActivityAt?: unknown
+  closedAt?: unknown
   workers?: unknown
   version?: unknown
   number?: unknown
@@ -339,6 +348,7 @@ export function parseInboxItem(
     workers,
     runningWorkerCount: workers.filter((w) => ['working', 'running'].includes(w.state ?? '')).length,
     lastActivityAt: typeof raw.lastActivityAt === 'number' ? raw.lastActivityAt : createdAt,
+    ...(typeof raw.closedAt === 'number' && { closedAt: raw.closedAt }),
     lastEventId: text(raw.lastEventId),
     waitNote: text(raw.wait?.text),
     closeNote: text(raw.closeNote),

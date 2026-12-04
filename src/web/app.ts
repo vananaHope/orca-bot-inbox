@@ -1,13 +1,14 @@
 // The panel: a header that says what waits on you, a strip of bot tiles to filter by, then the
 // items grouped by status. A press unfolds an item; its bot's chat is one more press away.
 import { html, useEffect, useMemo, useRef, useState } from '../vendor/preact.mjs'
-import { itemKey, shorten, whenLabel } from '../items'
+import { CLOSED_QUERY_BYTES, itemKey, queryBytes, shorten, whenLabel } from '../items'
 import { t } from '../i18n'
 import type {
   ActionKind,
   Board,
   BotItem,
   ClosedItemSummary,
+  ClosedPage,
   FocusRequest,
   ItemDetail,
   ItemStatus,
@@ -20,6 +21,10 @@ import {
   askOf,
   botLabel,
   buildView,
+  closedAtOf,
+  detailText,
+  isOlder,
+  validDetails,
   compressTimeline,
   DEFAULT_FOLDS,
   DEFAULT_OPEN,
@@ -42,7 +47,6 @@ import {
   seenValue,
   isSnoozed,
   moreLabel,
-  pruneStaleDetails,
   prSummary,
   snoozeChoices,
   toggleHost,
@@ -282,6 +286,9 @@ function actionNote(state: ActionPhase | undefined, pending: PendingAction | nul
 
 const ACTION_FIELD = { comment: 'text', cancel: 'reason', done: 'note', reopen: 'note' } as const
 
+/** A key pressed while an input method (Korean, Japanese…) still composes: its Enter confirms the text, never sends. */
+const composing = (event: KeyboardEvent) => event.isComposing || event.keyCode === 229
+
 /**
  * Comment, done, cancel or reopen from the panel, through the bot's action webhook. Done and cancel
  * ask for a second press; after an outcome Orca could not confirm, sending again takes a press that
@@ -354,7 +361,9 @@ function ActionBar({
               value=${text}
               onInput=${(event: Event) => setText((event.target as HTMLInputElement).value)}
               onKeyDown=${(event: KeyboardEvent) => {
-                if (event.key === 'Enter' && mode === 'comment') submit()
+                if (composing(event)) return
+                // after an unknown outcome only the button that says so sends again
+                if (event.key === 'Enter' && mode === 'comment' && !unknown && !event.repeat) submit()
                 if (event.key === 'Escape') setMode(null)
               }}
             />
@@ -875,7 +884,8 @@ function Detail({
                             onDraft({ picked, typed: { ...typed, [index]: value } })
                           }}
                           onKeyDown=${(event: KeyboardEvent) => {
-                            if (event.key === 'Enter' && !remote && ready) void send()
+                            if (composing(event) || event.repeat) return
+                            if (event.key === 'Enter' && !remote && ready && !uncertain) void send()
                           }}
                         />`
                       : remote || decision.replies.length
@@ -1023,13 +1033,15 @@ function Row({
       : null
   const workers = workerChips(item)
   const running = workers.filter((worker) => worker.running)
+  // the count is the item's own: a board cut to fit keeps only the first workers, to name an agent
+  const runningCount = item.runningWorkerCount ?? running.length
   // the chip stays the same element across refreshes: only its count and label change
-  const workerChip = running.length
+  const workerChip = runningCount
     ? html`<span
         class="worker-chip"
         title=${strings.workersTitle(workers.map((w) => `${w.running ? '●' : '○'} ${w.label}`).join('\n'))}
         ><span class="pulse" aria-hidden="true"></span
-        >${strings.workersRunning(running.length)}${running[0] ? html`<span class="agent clamp1">${shorten(running[0].label, 18)}</span>` : null}</span
+        >${strings.workersRunning(runningCount)}${running[0] ? html`<span class="agent clamp1">${shorten(running[0].label, 18)}</span>` : null}</span
       >`
     : null
   const noteChip = note ? html`<span class="chip pending-chip" role="status">${note}</span>` : null
@@ -1547,6 +1559,7 @@ export function App() {
   }, [typed])
   const searchInput = useRef<HTMLInputElement | null>(null)
   const [closed, setClosed] = useState<ClosedState>(NO_CLOSED)
+  const [searched, setSearched] = useState<{ needle: string; state: ClosedState } | null>(null)
   const [closedOpen, setClosedOpen] = useState(!DEFAULT_FOLDS.closed)
   const [closedToday, setClosedToday] = useState(false)
   const [closedPicked, setClosedPicked] = useState<string | null>(null)
@@ -1588,9 +1601,15 @@ export function App() {
       const key = latest.current.expanded
       const current = next.items.find((item) => item.key === key)
       detailReads.current.clear()
-      setDetails((all) => (key && current && all[key] ? { [key]: all[key] } : {}))
+      setDetails((all) => validDetails(key && current && all[key] ? { [key]: all[key] } : {}, next))
       setBoard(next)
       if (current) void loadDetail(current, true)
+      if (force) {
+        // what the person asked to read again includes the closed rows already on screen
+        const reread = closedNow.current.loaded
+        dropClosed()
+        if (reread) void loadClosed('first')
+      }
 
       setError(null)
     } catch (failure) {
@@ -1654,8 +1673,8 @@ export function App() {
         delete next[key]
         return next
       })
-    if (!current) return
-    setQuick((all) => ({ ...all, [key]: state === 'sent' ? { sentVersion: current.version } : state }))
+    // recorded even while the row is off screen (its host left, its bot unread): it may come back
+    setQuick((all) => ({ ...all, [key]: state === 'sent' ? { sentVersion: (current ?? item).version } : state }))
   }
   function quickAnswer(item: BotItem): void {
     const key = replyKey(item)
@@ -1768,41 +1787,88 @@ export function App() {
     }
   }
 
+  // the whole closed list and the rows one search found page apart, each for the hosts it was read on
   const closedRequest = useRef(0)
+  const searchRequest = useRef(0)
   const closedNow = useRef(closed)
   closedNow.current = closed
-  /** Reads closed items only when asked: a page, the next page, or the rows matching a search. */
-  async function loadClosed(mode: 'first' | 'more' | 'search', search = ''): Promise<void> {
+  const searchedNow = useRef(searched)
+  searchedNow.current = searched
+  const selectionOf = () => JSON.stringify([...(latest.current.board?.selectedHosts ?? [])].sort())
+  /** A page read on the hosts selected when it was asked for, added to what came before it. */
+  function withPage(base: ClosedState, page: ClosedPage, hosts: string): ClosedState {
+    const selected: string[] = JSON.parse(hosts)
+    const merged = mergeClosed(
+      base.items,
+      page.items.filter((row) => selected.includes(row.hostId))
+    )
+    return {
+      loaded: true,
+      loading: false,
+      items: merged.slice(0, MAX_CLOSED),
+      paged: base.paged + page.items.length,
+      total: page.total,
+      hasMore: page.hasMore,
+      truncated: base.truncated || page.truncated || merged.length > MAX_CLOSED,
+      error: null
+    }
+  }
+  /** Forgets every closed row read so far, and whatever is still on its way: another selection reads anew. */
+  function dropClosed(): void {
+    closedRequest.current++
+    searchRequest.current++
+    setClosed(NO_CLOSED)
+    setSearched(null)
+    setClosedPicked(null)
+  }
+  /** Reads the closed items only when asked: the first page or the next one. */
+  async function loadClosed(mode: 'first' | 'more'): Promise<void> {
     const request = ++closedRequest.current
+    const hosts = selectionOf()
     const before = closedNow.current
     setClosed({ ...before, loading: true, error: null })
     try {
       const page = await orca.plugin.request(
         'items.closed',
-        mode === 'search'
-          ? { query: search, limit: CLOSED_PAGE }
-          : { offset: mode === 'more' ? before.paged : 0, limit: CLOSED_PAGE },
+        { offset: mode === 'more' ? before.paged : 0, limit: CLOSED_PAGE },
         { timeoutMs: 45_000 }
       )
-      if (request !== closedRequest.current) return
-      const base = mode === 'first' ? [] : closedNow.current.items
-      const merged = mergeClosed(base, page.items)
-      setClosed({
-        loaded: true,
-        loading: false,
-        items: merged.slice(0, MAX_CLOSED),
-        paged: mode === 'search' ? before.paged : (mode === 'more' ? before.paged : 0) + page.items.length,
-        total: mode === 'search' ? Math.max(before.total, merged.length) : page.total,
-        hasMore: mode === 'search' ? before.hasMore || page.hasMore : page.hasMore,
-        truncated: (mode !== 'first' && before.truncated) || page.truncated || merged.length > MAX_CLOSED,
-        error: null
-      })
+      if (request !== closedRequest.current || hosts !== selectionOf()) return
+      setClosed(withPage(mode === 'more' ? closedNow.current : NO_CLOSED, page, hosts))
     } catch (failure) {
-      if (request !== closedRequest.current) return
+      if (request !== closedRequest.current || hosts !== selectionOf()) return
       setClosed({
         ...closedNow.current,
         loading: false,
         error: failure instanceof Error ? failure.message : String(failure)
+      })
+    }
+  }
+  /** Reads the closed items matching one search, a page at a time: its own pages, never the whole list's. */
+  async function loadSearch(needle: string, mode: 'first' | 'more'): Promise<void> {
+    if (!needle) return
+    const kept = searchedNow.current?.needle === needle ? searchedNow.current.state : NO_CLOSED
+    if (queryBytes(needle) > CLOSED_QUERY_BYTES) {
+      setSearched({ needle, state: { ...kept, loading: false, error: t().panel.searchTooLong(CLOSED_QUERY_BYTES) } })
+      return
+    }
+    const request = ++searchRequest.current
+    const hosts = selectionOf()
+    const base = mode === 'more' ? kept : NO_CLOSED
+    setSearched({ needle, state: { ...kept, loading: true, error: null } })
+    try {
+      const page = await orca.plugin.request(
+        'items.closed',
+        { query: needle, offset: base.paged, limit: CLOSED_PAGE },
+        { timeoutMs: 45_000 }
+      )
+      if (request !== searchRequest.current || hosts !== selectionOf()) return
+      setSearched({ needle, state: withPage(base, page, hosts) })
+    } catch (failure) {
+      if (request !== searchRequest.current || hosts !== selectionOf()) return
+      setSearched({
+        needle,
+        state: { ...kept, loading: false, error: failure instanceof Error ? failure.message : String(failure) }
       })
     }
   }
@@ -1853,14 +1919,28 @@ export function App() {
     await showWithPreview(item)
   }
 
-  /** The row's preview at once when it vouches for the item, then always item.show for the rest. */
+  /**
+   * The row's preview at once when it vouches for the item, then always item.show for the rest:
+   * asked for only once the preview is drawn, so reading it never comes before showing it.
+   */
   async function showWithPreview(item: BotItem): Promise<void> {
     const current = latest.current.board
     const preview = current && previewDetail(current, item)
     if (!preview) return loadDetail(item)
     setDetails((all) => ({ ...all, [item.key]: { status: 'preview', detail: preview } }))
-    await loadDetail(item, true)
+    afterShown.current.push({ item, after: renders.current })
   }
+  // Preact runs a render's pending effects before the next render: only a later render's effect
+  // finds the preview committed, so each read waits for an effect of a render after it was asked for
+  const afterShown = useRef<{ item: BotItem; after: number }[]>([])
+  const renders = useRef(0)
+  const thisRender = ++renders.current
+  useEffect(() => {
+    const due = afterShown.current.filter((queued) => queued.after < thisRender)
+    if (!due.length) return
+    afterShown.current = afterShown.current.filter((queued) => queued.after >= thisRender)
+    for (const { item } of due) void loadDetail(item, true)
+  })
 
   // a remote server can take seconds to answer: one request per item, and its button says it is under way
   const [opening, setOpening] = useState<string[]>([])
@@ -1954,13 +2034,18 @@ export function App() {
     if (!board) return
     const active = new Map(board.items.filter((row) => row.status === 'needs_you').map((row) => [replyKey(row), row]))
     // A missing row is authoritative only if its host and bot were actually read.
-    const unknown = (item: BotItem) => {
+    const unknown = (item: Pick<BotItem, 'key' | 'hostId' | 'bot'>) => {
       return (
         !board.items.some((row) => row.key === item.key) &&
         (!board.selectedHosts.includes(item.hostId) ||
           board.hosts.find((host) => host.id === item.hostId)?.reachable !== true ||
           board.failures.some((f) => f.hostId === item.hostId && (f.wholeHost || f.bot === item.bot)))
       )
+    }
+    /** The row a reply key names, as far as the board can tell: [host, bot, number, question]. */
+    const named = (key: string) => {
+      const [hostId, bot, number] = JSON.parse(key) as [string, string, number, string | null]
+      return { key: itemKey(hostId, number), hostId, bot }
     }
     for (const [key, pending] of Object.entries(timers.current)) {
       if (active.has(key) || unknown(pending.item)) continue
@@ -1975,16 +2060,37 @@ export function App() {
       Object.fromEntries(
         Object.entries(all).filter(([key, state]) => {
           const row = active.get(key)
-          if (!row) return !!timers.current[key]
+          // an outcome nobody could confirm outlives the row while the board cannot say it is gone:
+          // its question shown again is never offered in one gesture
+          if (!row)
+            return (
+              !!timers.current[key] ||
+              (typeof state === 'object' && 'unknown' in state && !!state.unknown && unknown(named(key)))
+            )
           return !(typeof state === 'object' && 'sentVersion' in state && state.sentVersion !== row.version)
         })
       )
     )
-    setDetails((all) => pruneStaleDetails(all, board.items))
+    setDetails((all) => validDetails(all, board))
+    // a closed row reopened is an open row now: it leaves the closed lists, and their offsets with it
+    const reopened = new Set(board.items.map((row) => row.key))
+    const without = (state: ClosedState): ClosedState => {
+      const items = state.items.filter((row) => !reopened.has(itemKey(row.hostId, row.number)))
+      const gone = state.items.length - items.length
+      return gone
+        ? { ...state, items, paged: Math.max(0, state.paged - gone), total: Math.max(0, state.total - gone) }
+        : state
+    }
+    setClosed(without)
+    setSearched((search) => {
+      if (!search) return search
+      const state = without(search.state)
+      return state === search.state ? search : { needle: search.needle, state }
+    })
     if (expanded === null) return
     const item = board.items.find((candidate) => candidate.key === expanded)
     if (!item) return
-    const cached = details[item.key]
+    const cached = validDetails(details, board)[item.key]
     const shown = cached?.status === 'ready' || cached?.status === 'preview' ? cached.detail : null
     if (!shown || !isDetailFresh(shown, item) || (cached?.status === 'preview' && shown.version !== item.version))
       void showWithPreview(item)
@@ -1996,11 +2102,20 @@ export function App() {
   // the worker reads the bots on its own and says when what they show changed
   useEffect(() => {
     const subscription = orca.plugin.on('board.changed', (next) => {
-      setDetails((all) => pruneStaleDetails(all, next.items))
+      setDetails((all) => validDetails(all, next))
       setBoard(next)
     })
     return () => subscription.dispose()
   }, [])
+
+  // closed rows belong to the hosts they were read on: another selection forgets them, and drops late pages
+  const selection = board ? JSON.stringify([...board.selectedHosts].sort()) : null
+  const readFor = useRef<string | null>(null)
+  useEffect(() => {
+    if (selection === null) return
+    if (readFor.current !== null && readFor.current !== selection) dropClosed()
+    readFor.current = selection
+  }, [selection])
 
   // an item another surface asked to show: unfolded once the board holds it
   const [focus, setFocus] = useState<FocusRequest | null>(null)
@@ -2020,6 +2135,12 @@ export function App() {
     setFocus(null)
     setBot(null)
     const key: GroupKey = isSnoozed(item, Date.now()) ? 'snoozed' : item.status
+    // whatever would hide it gives way: a search, another tile, the closed-only view, its group's older fold
+    setTyped('')
+    setQuery('')
+    setStatusFilter((status) => (status && status !== item.status ? null : status))
+    setClosedToday(false)
+    if (isOlder(item, olderDays, Date.now())) setOlderOpen((list) => (list.includes(key) ? list : [...list, key]))
     setOpen((list) => (list.includes(key) ? list : [...list, key]))
     setUncapped((list) => (list.includes(key) ? list : [...list, key]))
     // unfold: false only selects the card, as J and K do, so its triage bar shows
@@ -2046,9 +2167,20 @@ export function App() {
     }
   }, [])
 
+  // a detail item.show already read is searched too, whether or not its row carried a preview
+  const read = useMemo(
+    () =>
+      Object.fromEntries(
+        Object.entries(details).flatMap(([key, entry]) =>
+          entry.status === 'ready' ? [[key, detailText(entry.detail)]] : []
+        )
+      ),
+    [details]
+  )
   const view = useMemo(
-    () => (board ? buildView(board, { bot, open, uncapped, status: statusFilter, query, olderDays, olderOpen }) : null),
-    [board, bot, open, uncapped, statusFilter, query, olderDays, olderOpen]
+    () =>
+      board ? buildView(board, { bot, open, uncapped, status: statusFilter, query, olderDays, olderOpen, read }) : null,
+    [board, bot, open, uncapped, statusFilter, query, olderDays, olderOpen, read]
   )
 
   // the keyboard walks the rows on screen, top to bottom; a row's own keys act on the selected card
@@ -2151,24 +2283,42 @@ export function App() {
   }
   const fresh = board.items.filter(isFresh)
   const startOfToday = new Date(new Date().toDateString()).getTime()
+  // only rows of the hosts on screen, and not one the board shows open again
+  const openKeys = new Set(board.items.map((row) => row.key))
+  const shownClosed = (row: ClosedItemSummary) =>
+    board.selectedHosts.includes(row.hostId) && !openKeys.has(itemKey(row.hostId, row.number))
+  const catalogRows = closed.items.filter(shownClosed)
   const tiles = kpiTiles(
     board,
     closed.loaded
       ? {
-          items: closed.items,
-          // closed rows come latest first: one from before today means today's are all read
+          items: catalogRows,
+          // closed rows come latest activity first, and an item closes no later than its last activity:
+          // one from before today means today's are all read
           complete:
             !closed.truncated &&
-            (!closed.hasMore || closed.items.some((row) => (row.lastActivityAt ?? 0) < startOfToday))
+            (!closed.hasMore || catalogRows.some((row) => (row.lastActivityAt ?? 0) < startOfToday))
         }
       : null,
     Date.now()
   )
-  const closedRows = closed.items.filter(
+  // the closed rows this search found on the server, kept apart from the whole list's pages
+  const searchedHere = view.needle && searched?.needle === view.needle ? searched : null
+  const closedPool = searchedHere ? mergeClosed(catalogRows, searchedHere.state.items.filter(shownClosed)) : catalogRows
+  const closedRows = closedPool.filter(
     (row) =>
-      (!closedToday || (row.lastActivityAt ?? 0) >= startOfToday) &&
-      (!view.needle || closedText(row).includes(view.needle))
+      (!closedToday || closedAtOf(row) >= startOfToday) && (!view.needle || closedText(row).includes(view.needle))
   )
+  const closedState: ClosedState = searchedHere
+    ? {
+        ...searchedHere.state,
+        loaded: searchedHere.state.loaded || closed.loaded,
+        loading: searchedHere.state.loading || closed.loading,
+        error: searchedHere.state.error ?? closed.error
+      }
+    : closed
+  const searchBusy = !!searchedHere?.state.loading
+  const searchError = searchedHere?.state.error ?? null
   const found = (view.matches ?? 0) + (view.needle ? closedRows.length : 0)
   function pickTile(key: KpiTile['key']): void {
     if (key === 'closedToday') {
@@ -2243,6 +2393,7 @@ export function App() {
         value=${typed}
         onInput=${(event: Event) => setTyped((event.target as HTMLInputElement).value)}
         onKeyDown=${(event: KeyboardEvent) => {
+          if (composing(event)) return
           if (event.key === 'Escape' && typed) {
             event.stopPropagation()
             setTyped('')
@@ -2267,14 +2418,15 @@ export function App() {
     </div>
     ${
       view.needle && found > 0
-        ? html`<p class="search-summary muted" role="status">
+        ? html`<p class="search-summary muted" role="status" title=${strings.searchScope}>
             ${strings.searchCount(found)} ·
-            <button class="link" disabled=${closed.loading} onClick=${() => void loadClosed('search', query.trim())}>
+            <button class="link" disabled=${searchBusy} onClick=${() => void loadSearch(view.needle, 'first')}>
               ${strings.searchClosed}
             </button>
           </p>`
         : null
     }
+    ${view.needle && searchError ? html`<p class="note error search-error" role="alert">${searchError}</p>` : null}
     <${BotStrip} bots=${view.bots} current=${view.bot} onPick=${setBot} />
     ${
       board.failures.length || discoveryError
@@ -2290,8 +2442,8 @@ export function App() {
         ? html`<div class="empty search-empty" role="status">
             <strong>${strings.searchNone(query.trim())}</strong>
             <span class="muted">${strings.searchScope}</span>
-            <button class="link" disabled=${closed.loading} onClick=${() => void loadClosed('search', query.trim())}>
-              ${closed.loading ? strings.closedLoading : strings.searchClosed}
+            <button class="link" disabled=${searchBusy} onClick=${() => void loadSearch(view.needle, 'first')}>
+              ${searchBusy ? strings.closedLoading : strings.searchClosed}
             </button>
           </div>`
         : view.empty && view.empty !== 'search'
@@ -2350,7 +2502,7 @@ export function App() {
               )
     }
     <${ClosedSection}
-      state=${closed}
+      state=${closedState}
       rows=${closedRows}
       open=${closedOpen || closedToday || (!!view.needle && closedRows.length > 0)}
       today=${closedToday}
@@ -2362,7 +2514,7 @@ export function App() {
         if (closedToday) setClosedToday(false)
         setClosedOpen(!(closedOpen || closedToday))
       }}
-      onLoad=${(mode: 'first' | 'more') => void loadClosed(mode)}
+      onLoad=${(mode: 'first' | 'more') => void (searchedHere ? loadSearch(searchedHere.needle, mode) : loadClosed(mode))}
       onPick=${(key: string) => setClosedPicked(closedPicked === key ? null : key)}
       onAction=${(row: ClosedItemSummary, action: PanelAction, text: string, confirmed: boolean) =>
         void runAction({ ...row, key: itemKey(row.hostId, row.number) }, action, text, confirmed)}

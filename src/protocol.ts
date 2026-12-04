@@ -41,6 +41,7 @@ export type ClosedItemSummary = Pick<
   | 'uid'
   | 'closeNote'
   | 'lastActivityAt'
+  | 'closedAt'
   | 'version'
   | 'webhookConfigured'
 >
@@ -80,6 +81,8 @@ export type BotItem = ItemIdentity & {
   workers?: { id: string; title: string | null; state: string | null }[]
   runningWorkerCount?: number
   lastActivityAt?: number
+  /** When a closed item was closed, as Orca records it. */
+  closedAt?: number
   waitNote?: string | null
   closeNote?: string | null
   lastEventId?: string | null
