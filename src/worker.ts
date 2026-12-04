@@ -155,6 +155,7 @@ async function readItems(host: HostInfo, runner: Runner, avatars: Avatars, expir
   const names = await botNames(runner, host)
   const items: BotItem[] = []
   const failures: Board['failures'] = []
+  const failedBots = new Set<string>()
 
   for (let at = 0; at < names.length; at += PARALLEL) {
     if (expired()) throw new Error(t().hostTimeout)
@@ -166,17 +167,17 @@ async function readItems(host: HostInfo, runner: Runner, avatars: Avatars, expir
             if (found.cut) failures.push({ hostId: host.id, bot, reason: t().cutAt(PAGE * MAX_PAGES) })
           },
           (error: unknown) => {
+            failedBots.add(bot)
             failures.push({ hostId: host.id, bot, reason: messageOf(error) })
           }
         )
       )
     )
   }
-  const incomplete = new Set(failures.map((failure) => failure.bot))
   return {
     items,
     failures,
-    completeBots: names.filter((name) => !incomplete.has(name)),
+    readBots: names.filter((name) => !failedBots.has(name)),
     avatars: host.id === 'local' ? await avatars(names).catch(() => ({})) : {}
   }
 }
@@ -513,7 +514,7 @@ export default function activate(
   let shown = ''
   let shownStatus = ''
   const answering = new Set<string>()
-  const known = new Map<string, { items: Map<number, string>; bots: Set<string> }>()
+  const known = new Map<string, { items: Map<number, string>; pending: Set<string> }>()
   const write = serialQueue()
 
   // Retain confirmed deliveries until a successful read/merge/write can persist them.
@@ -547,10 +548,11 @@ export default function activate(
       const prior = known.get(host.id)
       const own = waiting.filter((i) => i.hostId === host.id)
       const failures = board.failures.filter((f) => f.hostId === host.id)
-      const bots = prior?.bots ?? new Set<string>()
-      newItems.push(...arrivals(prior?.items ?? null, own).filter((item) => bots.has(item.bot)))
-      for (const bot of host.completeBots ?? []) bots.add(bot)
-      known.set(host.id, { bots, items: nextKnown(prior?.items ?? null, own, failures) })
+      // Only bots unreadable at the host's first snapshot defer their baseline until recovery.
+      const pending = prior?.pending ?? new Set(failures.map((f) => f.bot))
+      newItems.push(...arrivals(prior?.items ?? null, own).filter((item) => !pending.has(item.bot)))
+      for (const bot of host.readBots ?? []) pending.delete(bot)
+      known.set(host.id, { pending, items: nextKnown(prior?.items ?? null, own, failures) })
     }
     const unread = board.failures.map((f) => (f.wholeHost ? t().hostLabel(f.bot) : f.bot))
     for (const id of board.selectedHosts) {
@@ -561,9 +563,13 @@ export default function activate(
     const allUnavailable = board.selectedHosts.every((id) => !board.hosts.find((h) => h.id === id)?.reachable)
     const line = allUnavailable
       ? failedLine(
-          board.failures.find((f) => f.hostId === 'local')?.reason ??
-            discoveryError ??
-            board.failures.map((f) => f.reason).join(', ')
+          [
+            ...new Set([
+              ...board.failures.filter((f) => f.hostId === 'local').map((f) => f.reason),
+              ...board.failures.filter((f) => f.hostId !== 'local').map((f) => f.reason),
+              ...(discoveryError ? [discoveryError] : [])
+            ])
+          ].join('\n')
         )
       : attentionLine(waiting, unread, discoveryError)
     const print = fingerprint(board)

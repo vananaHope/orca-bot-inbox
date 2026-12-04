@@ -195,6 +195,20 @@ export function readSeen(value: unknown): Record<string, string> {
 const botPrefix = (hostId: string) => 'seen-bot:' + JSON.stringify(hostId) + ':'
 export const botSeenKey = (hostId: string, bot: string) => botPrefix(hostId) + bot + ':seeded'
 
+const hostSeenKey = (id: string) => 'seen-host:' + id + ':seeded'
+const seeded = (value: string | undefined) => value === '1' || value === '2'
+
+export function isUnread(item: BotItem, seen: Record<string, string> | null, now: number) {
+  return (
+    seen !== null &&
+    seeded(seen[hostSeenKey(item.hostId)]) &&
+    seen[botSeenKey(item.hostId, item.bot)] !== 'pending' &&
+    item.status === 'needs_you' &&
+    !isSnoozed(item, now) &&
+    seen[item.key] !== seenValue(item)
+  )
+}
+
 export function seedSeen(board: Board, seen: Record<string, string>) {
   const next = { ...seen }
   let changed = false
@@ -209,21 +223,27 @@ export function seedSeen(board: Board, seen: Record<string, string>) {
   }
   for (const host of board.hosts) {
     if (!selected.has(host.id) || !host.reachable) continue
-    const marker = 'seen-host:' + host.id + ':seeded'
-    // Version 1 tracked only hosts. Preserve its existing unread items when migrating.
-    const legacy = next[marker] === '1'
-    const first = new Set((host.completeBots ?? []).filter((bot) => next[botSeenKey(host.id, bot)] !== '1'))
-    if (first.size) {
-      if (!legacy) {
-        for (const row of board.items)
-          if (row.hostId === host.id && first.has(row.bot) && row.status === 'needs_you') next[row.key] = seenValue(row)
-      }
-      for (const bot of first) next[botSeenKey(host.id, bot)] = '1'
-      changed = true
-    }
-    if (next[marker] !== '2') {
+    const marker = hostSeenKey(host.id)
+    const first = !seeded(next[marker])
+    const read = new Set(host.readBots)
+    if (first) {
+      for (const failure of board.failures)
+        if (failure.hostId === host.id && !read.has(failure.bot)) next[botSeenKey(host.id, failure.bot)] = 'pending'
       next[marker] = '2'
       changed = true
+    }
+    const seedBots = new Set<string>()
+    for (const bot of read) {
+      const key = botSeenKey(host.id, bot)
+      if (!first && next[key] !== 'pending') continue
+      seedBots.add(bot)
+      delete next[key]
+      changed = true
+    }
+    if (seedBots.size) {
+      for (const row of board.items)
+        if (row.hostId === host.id && seedBots.has(row.bot) && row.status === 'needs_you')
+          next[row.key] = seenValue(row)
     }
   }
   return changed ? next : seen

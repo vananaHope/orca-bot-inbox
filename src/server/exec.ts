@@ -215,7 +215,12 @@ export function run(
   timeoutMs = 20_000,
   signal?: AbortSignal
 ): Promise<string> {
-  return new Promise((resolve, reject) => {
+  // execFile can retain its signal listener after a spawn error. Scope it to this invocation.
+  const childAbort = signal && new AbortController()
+  const abort = () => childAbort?.abort(signal?.reason)
+  if (signal?.aborted) abort()
+  else signal?.addEventListener('abort', abort, { once: true })
+  return new Promise<string>((resolve, reject) => {
     let executable: string
     try {
       executable = resolveCommand(command)
@@ -228,7 +233,7 @@ export function run(
       args,
       {
         timeout: timeoutMs,
-        signal,
+        signal: childAbort?.signal,
         maxBuffer: 16 * 1024 * 1024,
         env: buildEnv(),
         windowsHide: process.platform === 'win32'
@@ -241,5 +246,5 @@ export function run(
       }
     )
     if (input !== undefined) child.stdin?.end(input)
-  })
+  }).finally(() => signal?.removeEventListener('abort', abort))
 }

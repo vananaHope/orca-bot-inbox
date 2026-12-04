@@ -1,5 +1,6 @@
 import { assert, test } from 'orca/testing'
 import childProcess from 'node:child_process'
+import { getEventListeners } from 'node:events'
 import { syncBuiltinESMExports } from 'node:module'
 import { mock } from 'node:test'
 import { loadHost } from '../worker'
@@ -171,10 +172,11 @@ test('commandFailure preserves stdout JSON error envelopes when stderr is empty'
   assert.equal(parseJsonErrorEnvelope('not json'), null)
 })
 
-type ExecCallback = (error: NodeJS.ErrnoException | null, stdout: string, stderr: string) => void
+type ExecCallback = (error: childProcess.ExecFileException | null, stdout: string, stderr: string) => void
 
 test('the default local and remote Orca runners pass the polling signal and timeout to execFile', async () => {
   const calls: { args: string[]; timeout: number; signal: AbortSignal }[] = []
+  let finish!: ExecCallback
   const configured = process.env.ORCA_CLI_COMMAND
   process.env.ORCA_CLI_COMMAND = process.execPath
   const exec = mock.method(
@@ -182,7 +184,7 @@ test('the default local and remote Orca runners pass the polling signal and time
     'execFile',
     (_exe: string, args: string[], options: { timeout: number; signal: AbortSignal }, callback: ExecCallback) => {
       calls.push({ args, ...options })
-      callback(null, JSON.stringify({ ok: true, result: { bots: [] } }), '')
+      finish = callback
       return {}
     }
   )
@@ -190,13 +192,15 @@ test('the default local and remote Orca runners pass the polling signal and time
   try {
     for (const id of ['local', 'rho']) {
       const parent = new AbortController()
-      await loadHost({ id, name: id }, undefined, async () => ({}), 14000, parent.signal)
+      const reading = loadHost({ id, name: id }, undefined, async () => ({}), 14000, parent.signal)
       const call = calls.at(-1)!
       assert.ok(call.args.includes('--json'))
       assert.equal(call.timeout, id === 'local' ? 20000 : 8000)
       assert.equal(call.signal.aborted, false)
       parent.abort()
       assert.equal(call.signal.aborted, true)
+      finish(Object.assign(new Error('aborted'), { code: 'ABORT_ERR' }), '', '')
+      await assert.rejects(reading, /aborted/)
     }
   } finally {
     exec.mock.restore()
@@ -229,5 +233,26 @@ test('execFile errors retain ENOENT installation guidance and EMFILE details', a
       exec.mock.restore()
       syncBuiltinESMExports()
     }
+  }
+})
+
+test('repeated spawn failures release the polling generation abort listener', async () => {
+  const parent = new AbortController()
+  const nativeExec = childProcess.execFile
+  const exec = mock.method(
+    childProcess,
+    'execFile',
+    (_file: string, args: string[], options: { signal: AbortSignal }, callback: ExecCallback) =>
+      nativeExec(process.execPath + '.missing-orca-inbox', args, { ...options, encoding: 'utf8' }, callback)
+  )
+  syncBuiltinESMExports()
+  try {
+    for (let i = 0; i < 12; i++) {
+      await assert.rejects(run('node', [], undefined, 20000, parent.signal), /not installed/)
+      assert.equal(getEventListeners(parent.signal, 'abort').length, 0)
+    }
+  } finally {
+    exec.mock.restore()
+    syncBuiltinESMExports()
   }
 })

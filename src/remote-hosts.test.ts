@@ -4,7 +4,7 @@ import activate, { loadHost, waitingOnYou } from './worker'
 import { CommandError } from './server/exec'
 import { hostPoller, serialQueue } from './server/polling'
 import { item } from './test-fixtures'
-import { botSeenKey, buildView, seedSeen, readSeen } from './web/view'
+import { isUnread, buildView, seedSeen, readSeen } from './web/view'
 import type { Board } from './protocol'
 
 const remote = 'rho'
@@ -832,64 +832,123 @@ test('an arrival is delivered even when selection changes while its status-bar u
   assert.match(notes[0]!.body, /^15 /)
 })
 
-test('initial failures and truncation seed only on the first complete bot read, including an empty healthy bot', async () => {
+async function seedHarness(id: string, initialB?: number[] | 'offline') {
+  const lists: Record<string, number[] | 'offline'> = { A: [] }
+  if (initialB !== undefined) lists.B = initialB
+  const f = fixture(),
+    run = f.runner
+  f.runner = async (args, ...rest) => {
+    if (args[0] === 'bot' && args[1] === 'list') return envelope({ bots: Object.keys(lists).map((name) => ({ name })) })
+    const bot = argsFor(args, 'bot')
+    if (!bot) return run(args, ...rest)
+    const numbers = lists[bot]
+    if (numbers === 'offline') throw new Error('offline')
+    const offset = Number(argsFor(args, 'cursor') ?? 0)
+    return envelope({
+      items: numbers.slice(offset, offset + 100).map((number) => ({
+        number,
+        status: 'needs_you',
+        createdAt: 1,
+        title: 'Decision',
+        question: { eventId: 'q' + number }
+      })),
+      nextCursor: offset + 100 < numbers.length ? String(offset + 100) : null
+    })
+  }
+  const { worker, host } = await harness(f, (api) => {
+    const get = api.storage.get
+    api.storage.get = async (key) => (key === 'selectedHosts' ? [id] : get(key))
+  })
+  const read = () => worker.request('hosts.select', { hostIds: [id] })
+  const notes = () => (host.callsOf('notifications.show') as { body: string }[]).map((note) => note.body)
+  return { lists, read, notes }
+}
+
+test('a new bot on a seeded host notifies and stays unread even if the panel missed its empty roster entry', async () => {
   for (const id of ['local', remote])
-    for (const initial of ['failed', 'capped']) {
-      const f = fixture(),
-        run = f.runner
-      let phase = initial,
-        hadNew = false
-      f.runner = async (args, ...rest) => {
-        if (args[0] === 'bot' && args[1] === 'list')
-          return envelope({ bots: [{ name: 'Empty' }, { name: 'Recovering' }] })
-        const bot = argsFor(args, 'bot')
-        if (!bot) return run(args, ...rest)
-        if (bot === 'Recovering' && phase === 'failed') throw new Error('offline')
-        const capped = bot === 'Recovering' && phase === 'capped'
-        const numbers =
-          bot === 'Recovering' ? (capped ? [100] : hadNew ? [100, 101, 102] : [100, 101]) : hadNew ? [44] : []
-        return envelope({
-          items: numbers.map((number) => ({
-            number,
-            status: 'needs_you',
-            createdAt: 1,
-            title: 'Decision',
-            question: { eventId: 'q' }
-          })),
-          nextCursor: capped ? 'more' : null
-        })
+    for (const emptyFirst of [false, true]) {
+      const { lists, read, notes } = await seedHarness(id)
+      const saved = seedSeen(await read(), {})
+      if (emptyFirst) {
+        lists.B = []
+        await read()
       }
-      const { worker, host } = await harness(f, (api) => {
-        const get = api.storage.get
-        api.storage.get = async (key) => (key === 'selectedHosts' ? [id] : get(key))
-      })
-      const read = () => worker.request('hosts.select', { hostIds: [id] })
-      const first = await read()
-      let seen = seedSeen(first, {})
-      assert.equal(seen[botSeenKey(id, 'Recovering')], undefined)
-      phase = 'healthy'
-      const recovered = await read()
-      seen = seedSeen(recovered, seen)
-      assert.equal(seen[botSeenKey(id, 'Recovering')], '1')
-      for (const row of recovered.items) assert.equal(seen[row.key], 'q')
-      assert.equal(host.callsOf('notifications.show').length, 0)
-      phase = 'failed'
-      seen = seedSeen(await read(), seen)
-      hadNew = true
-      phase = 'healthy'
-      const final = await read()
-      seen = seedSeen(final, seen)
-      assert.deepEqual(
-        final.items
-          .filter((row) => seen[row.key] !== 'q')
-          .map((row) => row.number)
-          .sort((a, b) => a - b),
-        [44, 102]
-      )
-      const notes = host.callsOf('notifications.show') as { title: string }[]
-      assert.equal(notes.length, 1)
-      assert.match(notes[0].title, /2 new items/)
+      lists.B = [50]
+      const board = await read()
+      const seen = seedSeen(board, readSeen(saved))
+      assert.deepEqual(notes(), ['50 Decision'])
+      assert.equal(isUnread(board.items[0], seen, Date.now()), true)
     }
+})
+
+test('a continuously capped bot seeds visible items once and keeps new and previously unread questions', async () => {
+  for (const id of ['local', remote]) {
+    const numbers = Array.from({ length: 501 }, (_, index) => 50 + index)
+    const { lists, read, notes } = await seedHarness(id, numbers)
+    const first = await read()
+    assert.equal(first.items.length, 500)
+    assert.equal(first.failures[0].bot, 'B')
+    const seeded = seedSeen(first, {})
+    const question50 = first.items.find((row) => row.number === 50)!
+    assert.equal(isUnread(question50, seeded, Date.now()), false)
+    const existing = readSeen(id === 'local' ? { '9': 'q9' } : { ['seen-host:' + id + ':seeded']: '2' })
+    assert.equal(isUnread(question50, seedSeen(first, existing), Date.now()), true)
+    lists.B = [49, ...numbers]
+    const next = await read()
+    assert.equal(next.items.length, 500)
+    assert.equal(next.failures[0].bot, 'B')
+    const seen = seedSeen(next, seeded)
+    assert.deepEqual(
+      next.items.filter((row) => isUnread(row, seen, Date.now())).map((row) => row.number),
+      [49]
+    )
+    assert.deepEqual(notes(), ['49 Decision'])
+  }
+})
+
+test('only a bot that missed the initial baseline seeds on recovery, without marking its sibling read', async () => {
+  for (const id of ['local', remote]) {
+    const { lists, read, notes } = await seedHarness(id, 'offline')
+    let seen = seedSeen(await read(), {})
+    lists.A = [51]
+    lists.B = [50]
+    const recovery = await read()
+    const b = recovery.items.find((row) => row.bot === 'B')!
+    // The panel may render the recovery board before the seed effect commits.
+    assert.equal(isUnread(b, seen, Date.now()), false)
+    seen = seedSeen(recovery, seen)
+    assert.equal(seen[b.key], 'q50')
+    assert.deepEqual(
+      recovery.items.filter((row) => isUnread(row, seen, Date.now())).map((row) => row.number),
+      [51]
+    )
+    assert.deepEqual(notes(), ['51 Decision'])
+    lists.B = 'offline'
+    seen = seedSeen(await read(), seen)
+    lists.B = [50, 52]
+    const next = await read()
+    assert.equal(
+      isUnread(
+        next.items.find((row) => row.number === 52)!,
+        seedSeen(next, seen),
+        Date.now()
+      ),
+      true
+    )
+    assert.deepEqual(notes(), ['51 Decision', '52 Decision'])
+  }
+})
+
+test('legacy numeric local history preserves an unread question across the first failed bot read', async () => {
+  const { lists, read, notes } = await seedHarness('local', 'offline')
+  const seen = seedSeen(await read(), readSeen({ '9': 'q9' }))
+  lists.B = [50]
+  const recovered = await read()
+  const restored = seedSeen(recovered, readSeen(seen))
+  assert.equal(restored['9'], 'q9')
+  assert.equal(restored['50'], undefined)
+  assert.equal(isUnread(recovered.items[0], restored, Date.now()), true)
+  assert.equal(notes().length, 0)
 })
 
 test('two simultaneous board reads share one local CLI read in the same generation', async () => {
@@ -1007,7 +1066,7 @@ test('status distinguishes a whole host from a bot and keeps discovery diagnosti
   await choose()
   const failed = host.callsOf('statusBar.update').at(-1) as { text: string; tooltip: string }
   assert.equal(failed.text, 'Bots !')
-  assert.match(failed.tooltip, /local offline/)
+  assert.match(failed.tooltip, /local offline[\s\S]*connection[\s\S]*directory down/)
 })
 
 test('a saved receipt still blocks resend during a read outage, and the same item accepts its next question', async () => {
@@ -1055,7 +1114,7 @@ test('storage-only publication evaluates Orca snooze expiry at the current time 
       })
     return run(args, ...rest)
   }
-  const { worker } = await harness(f)
+  const { worker, host } = await harness(f)
   const before = await worker.request('board.load')
   assert.equal(before.items[0].snoozedUntil, deadline)
   const now = Date.now
@@ -1064,6 +1123,7 @@ test('storage-only publication evaluates Orca snooze expiry at the current time 
     const after = await worker.request('item.snooze', { number: 15, until: null })
     assert.equal(after.loadedAt, before.loadedAt)
     assert.equal(waitingOnYou(after, Date.now()).length, 1)
+    assert.equal((host.callsOf('statusBar.update').at(-1) as { text: string }).text, 'Bots 1')
     const view = buildView(after, { bot: null, open: [], uncapped: [] })
     assert.deepEqual(
       view.groups.map((g) => g.status),

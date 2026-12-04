@@ -1,6 +1,6 @@
 import { test, assert } from 'orca/testing'
 import { JSDOM } from 'jsdom'
-import { render, html } from '../vendor/preact.mjs'
+import { render, html, useEffect } from '../vendor/preact.mjs'
 import { App } from './app'
 import { item } from '../test-fixtures'
 import { setLanguage, t } from '../i18n'
@@ -18,7 +18,7 @@ test('refresh invalidates folded details and replaces an expanded free question 
   const root = dom.window.document.querySelector<HTMLElement>('#root')!
   const board: Board = {
     items: [item({ hostId: 'rho', number: 14, questionId: 'q' })],
-    hosts: [{ id: 'rho', name: 'Rho', reachable: true, completeBots: ['Cofounder'] }],
+    hosts: [{ id: 'rho', name: 'Rho', reachable: true, readBots: ['Cofounder'] }],
     selectedHosts: ['rho'],
     failures: [{ hostId: 'rho', bot: 'Other', reason: '500 item limit' }],
     loadedAt: 1,
@@ -80,7 +80,8 @@ test('refresh invalidates folded details and replaces an expanded free question 
     comment = 'Background update'
     release()
     await until(() => !!root.textContent?.includes(comment))
-    board.items.push(item({ hostId: 'rho', number: 15, questionId: 'q2', title: 'Second decision' }))
+    board.hosts[0].readBots!.push('New bot')
+    board.items.push(item({ hostId: 'rho', bot: 'New bot', number: 15, questionId: 'q2', title: 'Second decision' }))
     click('button.icon-button[aria-busy]')
     await until(() => root.querySelectorAll('.fresh').length === 1)
     assert.match(root.querySelector('.fresh')!.closest('button.item')!.textContent!, /Second decision/)
@@ -99,7 +100,7 @@ test('late detail results cannot replace later reads and failed background reads
   const root = dom.window.document.querySelector('main')!
   const board: Board = {
     items: [item({ number: 14, questionId: 'q' })],
-    hosts: [{ id: 'local', name: 'SRP', reachable: true, completeBots: ['Cofounder'] }],
+    hosts: [{ id: 'local', name: 'SRP', reachable: true, readBots: ['Cofounder'] }],
     selectedHosts: ['local'],
     failures: [],
     discoveryError: 'Discovery offline.',
@@ -135,8 +136,16 @@ test('late detail results cannot replace later reads and failed background reads
   Object.assign(globalThis, { document: dom.window.document, window: dom.window, orca: api })
   const click = (selector: string) => root.querySelector<HTMLButtonElement>(selector)!.click()
   const refresh = () => click('button.icon-button[aria-busy]')
-  // The bundled Preact scheduler flushes passive effects after 100 ms without browser animation frames.
-  const tick = () => new Promise((resolve) => setTimeout(resolve, 130))
+  // Wait for pending RPC continuations, then for Preact to flush the effects queued by that render.
+  const probe = dom.window.document.createElement('div')
+  function AfterEffects({ done }: { done: () => void }) {
+    useEffect(done, [done])
+    return null
+  }
+  const tick = async () => {
+    await new Promise<void>((done) => setImmediate(done))
+    await new Promise<void>((done) => render(html`<${AfterEffects} done=${done} />`, probe))
+  }
   try {
     render(html`<${App} />`, root)
     await until(() => !!root.querySelector('button.item'))
@@ -153,8 +162,7 @@ test('late detail results cannot replace later reads and failed background reads
     await until(() => reads.length === 2)
     await tick()
     reads[1].ok('Current body')
-    await tick()
-    assert.ok(root.querySelector('input.own'))
+    await until(() => !!root.querySelector('input.own'))
     assert.match(root.textContent!, /Server Rho: unavailable/)
     assert.match(root.textContent!, /Other: truncated/)
     assert.ok(!root.textContent!.includes('Server Other'))
@@ -197,6 +205,7 @@ test('late detail results cannot replace later reads and failed background reads
     assert.match(root.querySelector('.detail [role="alert"]')!.textContent!, /Detail offline/)
   } finally {
     render(html`<span />`, root)
+    render(html`<span />`, probe)
     dom.window.close()
     for (const key of ['window', 'document', 'orca']) Reflect.deleteProperty(globalThis, key)
   }

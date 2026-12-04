@@ -13,7 +13,7 @@ import {
   isDetailFresh,
   readSeen,
   seedSeen,
-  botSeenKey,
+  isUnread,
   seenValue,
   isSnoozed,
   moreLabel,
@@ -931,12 +931,7 @@ export function App() {
   // unread: a card whose current question was never opened, answered or set aside here
   const [seen, setSeen] = useState<Record<string, string> | null>(null)
 
-  const isFresh = (item: BotItem) =>
-    seen !== null &&
-    seen[botSeenKey(item.hostId, item.bot)] === '1' &&
-    item.status === 'needs_you' &&
-    !isSnoozed(item, Date.now()) &&
-    seen[item.key] !== seenValue(item)
+  const isFresh = (item: BotItem) => isUnread(item, seen, Date.now())
   function markSeen(item: BotItem): void {
     setSeen((all) => {
       if (!all || all[item.key] === seenValue(item)) return all

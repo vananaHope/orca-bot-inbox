@@ -2,7 +2,7 @@ import type { OrcaWorkerApi } from 'orca/worker'
 import type { Board, HostInfo } from '../protocol.ts'
 import { t } from '../i18n.ts'
 
-type HostRead = Pick<Board, 'items' | 'avatars' | 'failures'> & Pick<HostInfo, 'completeBots'>
+type HostRead = Pick<Board, 'items' | 'avatars' | 'failures'> & Pick<HostInfo, 'readBots'>
 type Snapshot = HostRead & { error?: string; at: number }
 const CATALOG_TTL = 90_000
 const local: HostInfo = { id: 'local', name: 'local' }
@@ -90,7 +90,7 @@ export function hostPoller(
         ? {
             ...host,
             reachable: snapshot.error === undefined,
-            completeBots: snapshot.completeBots,
+            readBots: snapshot.readBots,
             ...(snapshot.error !== undefined && { error: snapshot.error })
           }
         : host

@@ -6,8 +6,8 @@ export type HostInfo = {
   name: string
   reachable?: boolean
   error?: string
-  /** Bots whose latest item list was read to the end, including bots with no open items. */
-  completeBots?: string[]
+  /** Bots that returned an item list, including empty lists and lists capped at 500 items. */
+  readBots?: string[]
 }
 /** Only the local host accepts panel answers. Remote items are read-only and open in the bot home. */
 export type ItemIdentity = { hostId: string; hostName: string; key: string }
