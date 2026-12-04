@@ -7,7 +7,8 @@ export type ActionInput = {
   bot: string
   number: number
   action: ActionKind
-  expectedVersion?: string | number
+  expectedVersion?: string | number | null
+  expectedQuestionEventId?: string | null
   decisionQuestion?: string
   selectedOption?: string
   replyText?: string
@@ -29,11 +30,30 @@ export type PendingAction = {
 }
 export type ClosedItem = Omit<BotItem, 'status'> & { status: 'done' | 'canceled' }
 export type InboxItem = BotItem | ClosedItem
+export type ClosedItemSummary = Pick<
+  ClosedItem,
+  | 'hostId'
+  | 'hostName'
+  | 'bot'
+  | 'number'
+  | 'title'
+  | 'status'
+  | 'uid'
+  | 'closeNote'
+  | 'lastActivityAt'
+  | 'version'
+  | 'webhookConfigured'
+> & { url?: string }
+export type ClosedQuery = { hostIds?: string[]; query?: string; offset?: number; limit?: number }
+export type ClosedPage = { items: ClosedItemSummary[]; total: number; hasMore: boolean; truncated: boolean }
 export type WebhookInfo = {
   hostId: string
   bot: string
   configured: boolean
   preview: string | null
+  shellHint: string
+  supportedShells: string[]
+  setupCommandPwsh: string
   setupCommand: string
   isRemote: boolean
 }
@@ -124,7 +144,8 @@ export type ItemDetail = ItemIdentity & {
 }
 
 export type Board = {
-  closedItems?: ClosedItem[]
+  truncated?: boolean
+  closedCountsComplete?: boolean
   counts?: Record<'needsYou' | 'inProgress' | 'waiting' | 'planned' | 'done' | 'canceled' | 'open', number>
   pendingActions?: PendingAction[]
   webhooks?: WebhookInfo[]
@@ -144,8 +165,9 @@ export type Board = {
 
 declare module 'orca' {
   interface PluginRequests {
+    'items.closed': { input: ClosedQuery | undefined; output: ClosedPage }
     'webhook.save': { input: { hostId: string; bot: string; url: string }; output: Board }
-    'item.action': { input: ActionInput; output: { sent: boolean; actionId?: string; error?: string } }
+    'item.action': { input: ActionInput; output: { sent: boolean; actionId?: string; stale?: boolean; error?: string } }
     /** Save the host selection and return a freshly polled board. */
     'hosts.select': { input: { hostIds: string[] }; output: Board }
     'board.load': { input: { refresh?: boolean } | undefined; output: Board }
@@ -162,13 +184,13 @@ declare module 'orca' {
     }
     /** Unfolds one item in every open panel: what a command or `orca plugin dev request` uses to show it. */
     'item.focus': { input: FocusRequest; output: { posted: boolean } }
-    /** Sends the person's answers into the chat that owns the item, once the item still waits on them. */
+    /** Delivers verified answers by bot webhook or local chat handoff. */
     'item.answer': {
       input: {
         hostId?: string
         number: number
-        answers: { question: string; reply: string }[]
-        expectedVersion?: string | number
+        answers: { question: string; reply: string; selectedOption?: string }[]
+        expectedVersion?: string | number | null
         expectedQuestionEventId?: string | null
       }
       output: {

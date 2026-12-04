@@ -4,7 +4,7 @@ Every item your [Orca](https://orca.dev) bots wait on you for, in one panel of t
 
 ![Bot Inbox: four bot chats struck through down to One inbox, beside the panel showing a release question with its proposed replies](assets/cover.png)
 
-It reads local bots by default and can also read the bots of the paired Orca servers you pick in the panel, through the `orca` CLI. It keeps reading them while Orca runs, and counts what needs you in the status bar.
+It reads local bots by default and can also read the bots of the paired Orca servers you pick in the panel, through the `orca` CLI. It keeps reading them while Orca runs, and counts unsnoozed needs-you and in-progress items in the status bar.
 
 ## What you get
 
@@ -13,10 +13,10 @@ It reads local bots by default and can also read the bots of the paired Orca ser
 - **Several Orca hosts.** Once Orca has at least one paired server, a row of host chips under the header picks whose items to show: this computer, any of the servers, or several at once. One host always stays selected, and a host that could not be read is marked with why. While a server is selected, each item names its host, and bots of one name on two hosts get one tile each.
 - **Open chat first.** Every row offers **Open chat** on hover or keyboard focus, and an unfolded item has it above the question. On local and remote items, pick a suggested reply or type your own, then use **Copy & Open chat** to paste it into the bot’s chat.
 - **Answer from the panel.** An unfolded local item shows the decision first: each question the bot asks, its proposed replies with the recommended one marked, a field for your own answer, and **Send answer**, which posts the answer to the bot in the item's chat. It is a chat message, not an approval recorded in Orca: give an official owner approval (push, PR, merge) through **Open chat** or the Orca item. With a configured action webhook, **Send answer** delivers to the bot automation on either host. A matching local detail read from the last 15 seconds saves a second CLI lookup on the handoff path. The row and detail show delivery as soon as the send completes. The explanation, the description and the history follow, folded when long.
-- **Triage from the row.** On hover or keyboard focus, a row that needs you also offers the recommended reply in one press when a local bot asks a single question, with four seconds to undo, and a clock that snoozes it until tomorrow.
+- **Triage from the row.** On hover or keyboard focus, a row that needs you also offers the recommended reply in one press when a local or webhook-enabled remote bot asks a single question, with four seconds to undo, and a clock that snoozes it until tomorrow.
 - **Snooze.** Set an item aside until tomorrow, next Monday or a week out, each at 9 AM. It leaves its group and the count, and comes back on its day with a notification.
-- **Status bar and notifications.** A status bar item counts the items that need you, amber when there is one, and opens the panel. A desktop notification names each item that newly needs you.
-- **Keyboard.** `J` and `K` move between items, `Enter` sends the recommended reply of a local item and unfolds a remote one, the arrows unfold and fold, `R` snoozes until tomorrow, `C` opens the bot's chat, `?` lists the shortcuts.
+- **Status bar and notifications.** A status bar item shows unsnoozed needs-you and active counts, amber when something needs you, and opens the panel. A desktop notification names each item that newly needs you.
+- **Keyboard.** `J` and `K` move between items, `Enter` offers the recommended reply for local or webhook-enabled remote items and unfolds read-only remote items, the arrows unfold and fold, `R` snoozes until tomorrow, `C` opens the bot's chat, `?` lists the shortcuts.
 - **Linked pull requests.** The pull requests a bot linked to an item show with the state Orca last checked (checks failing, running or passed, draft, merged), each opening on GitHub.
 - **English, French or Korean.** The **Language** setting (Settings, Plugins, Bot Inbox) follows the system language by default. Korean (`ko`) is selected automatically on Korean systems. Deadlines are read in English and French, whatever the panel speaks.
 
@@ -38,8 +38,8 @@ Orca shows what the plugin may do and asks you to approve it. The panel appears 
 
 The plugin runs its own code on your machine, as you, which Orca marks as **Full access**: its worker is a Node process so it can run the `orca` CLI and read the bots' mascots from disk. Here is what that code does with it.
 
-- **Your bots.** No plugin API lists bot items, so the worker runs `orca bot list` and `orca bot item list` for each bot, and `orca bot item show` when you unfold an item. The worker discovers paired servers with `orca environment list`. Pressing a host chip saves the environment IDs to poll (`hosts.select`). Recent closed items are collected separately from open rows and notifications.
-- **Your actions.** Each host and bot can have its own action webhook. The worker sends explicit panel actions to that endpoint over HTTPS (HTTP is available for loopback development). Bot Inbox keeps the URL in Orca's encrypted secret storage and shows the endpoint origin in settings metadata. Run a remote bot's setup command on that bot's machine. Without a webhook, local answers use the existing chat handoff and remote answers use **Copy & Open chat**.
+- **Your bots.** No plugin API lists bot items, so the worker runs `orca bot list` and `orca bot item list` for each bot, and `orca bot item show` when you unfold an item. The worker discovers paired servers with `orca environment list`. Pressing a host chip saves the environment IDs to poll (`hosts.select`). The paginated `items.closed` request loads closed summaries on demand. Counts reflect the cached history and `closedCountsComplete` indicates coverage.
+- **Your actions.** Each host and bot can have its own action webhook. The worker sends explicit panel actions to that endpoint over HTTPS (HTTP is available for loopback development). Bot Inbox keeps the URL in Orca's encrypted secret storage and shows the endpoint origin in settings metadata. Run a remote bot's setup command on that bot's machine. Use `setupCommand` in bash or zsh, or `setupCommandPwsh` in PowerShell 7 (pwsh). From Windows PowerShell 5.1 or cmd, open pwsh or Git Bash first. Without a webhook, local answers use the existing chat handoff and remote answers use **Copy & Open chat**.
 - **Orca.** For a remote item, **Open chat** finds the bot home in `orca worktree ps --since 30d`. `workspace:write` shows a bot's workspace when you press **Open chat**; `agent:read` to read the bots again when an agent's status settles; `notifications:show` for what newly needs you; `settings:own` for the language and polling interval.
 - **Storage.** It keeps the selected hosts, snoozes, answer receipts and seen items in its own storage (`storage:own`). Local entries use the item number and remote entries use `hostId:number`.
 
@@ -49,7 +49,7 @@ Orca handles connections to paired servers. A configured bot automation handles 
 
 - Tested on macOS. The mascots are read from the Orca app's own assets; a bot whose mascot cannot be found gets its initials.
 - The bots are read every 30 seconds by default (configurable from 5 to 300 seconds) and once an agent's status settles, so a change made elsewhere can take that long to show.
-- An answer is a message in the item's chat, not a click on the bot's own reply buttons: the bot reads it as it reads anything you write there, and the item stays in **Needs you** until Orca itself moves it.
+- The local handoff fallback delivers a message in the item’s chat. Webhook actions run through the configured automation. An item stays in **Needs you** until Orca records a change.
 - Remote bots show initials. Direct panel delivery requires an action webhook for that host and bot.
 - A bot with more than 500 open items is cut at 500, and the panel says so.
 - Orca manifests cannot be localised, so the panel's title and command stay in English.

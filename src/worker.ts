@@ -1,15 +1,17 @@
 // The plugin's worker: reads every bot's open items through the `orca` CLI, since no host method
 // lists them, and keeps reading them while Orca runs, to count what waits on you in the status bar
 // and notify what newly does. Only an explicit panel request can send a handoff.
+import { bridgeBoard, isBoard, POST_BYTES } from './server/bridge.ts'
+import { closedCatalog } from './server/closed.ts'
 import { randomUUID } from 'node:crypto'
-import { WebhookStore, actionPayload, deliver, redactUrls } from './server/webhooks.ts'
+import { WebhookStore, WebhookFailure, actionPayload, deliver, redactUrls } from './server/webhooks.ts'
 import { pendingTracker } from './server/pending.ts'
 import type { PluginRequests, PluginRequestInput, PluginRequestOutput } from 'orca/host'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { botKey, isSnoozed, itemKey, parseInboxItem } from './items.ts'
-import { toItemDetail } from './detail.ts'
+import { plainText, toItemDetail } from './detail.ts'
 import { resolveLanguage, setLanguage, t } from './i18n.ts'
-import type { ActionInput, Board, BotItem, ClosedItem, InboxItem, HostInfo, ItemDetail } from './protocol.ts'
+import type { ActionInput, Board, BotItem, InboxItem, HostInfo, ItemDetail } from './protocol.ts'
 import { hostPoller, serialQueue } from './server/polling.ts'
 import { botAvatars } from './server/avatars.ts'
 import { CommandError, parseJsonErrorEnvelope, run } from './server/exec.ts'
@@ -115,41 +117,31 @@ async function botNames(runner: Runner, host: HostInfo): Promise<string[]> {
   ]
 }
 
-async function listBotItems(
-  runner: Runner,
-  bot: string,
-  host: HostInfo,
-  all = true
-): Promise<{ items: BotItem[]; closedItems: ClosedItem[]; cut: boolean }> {
-  const items: BotItem[] = []
-  const closedItems: ClosedItem[] = []
+async function listBotItems(runner: Runner, bot: string, host: HostInfo, closed = false) {
+  const items: InboxItem[] = []
   let cursor: string | null = null
+  let cut = false
   for (let page = 0; page < MAX_PAGES; page++) {
-    const args = [
-      'bot',
-      'item',
-      'list',
-      ...environmentArgs(host),
-      option('bot', bot),
-      ...(all ? ['--all'] : []),
-      '--limit',
-      String(PAGE)
-    ]
+    const args = ['bot', 'item', 'list', ...environmentArgs(host), option('bot', bot), '--limit', String(PAGE)]
+    if (closed) args.push('--status', 'done,canceled')
     if (cursor) args.push(option('cursor', cursor))
-    const result = await cli<{ items?: unknown[]; nextCursor?: unknown }>(runner, args, host)
-    for (const raw of result.items ?? []) {
+    let result: { items?: unknown[]; nextCursor?: unknown }
+    try {
+      result = await cli<typeof result>(runner, args, host)
+    } catch (error) {
+      if (!closed || !items.length) throw error
+      return { items, cut: true }
+    }
+    const batch = result.items ?? []
+    if (batch.length > PAGE) cut = true
+    for (const raw of batch.slice(0, PAGE)) {
       const item = parseInboxItem(bot, raw as Parameters<typeof parseInboxItem>[1], Date.now(), host.id, host.name)
-      if (item?.status === 'done' || item?.status === 'canceled') closedItems.push(item)
-      else if (item) items.push(item as BotItem)
+      if (item && (item.status === 'done' || item.status === 'canceled') === closed) items.push(item)
     }
     cursor = typeof result.nextCursor === 'string' ? result.nextCursor : null
     if (!cursor) break
   }
-  if (all && cursor && closedItems.length) {
-    const open = await listBotItems(runner, bot, host, false)
-    return { ...open, closedItems }
-  }
-  return { items, closedItems, cut: cursor !== null }
+  return { items, cut: cut || !!cursor }
 }
 
 type Avatars = (names: string[]) => Promise<Board['avatars']>
@@ -192,7 +184,6 @@ export async function loadHost(
 async function readItems(host: HostInfo, runner: Runner, avatars: Avatars, expired = () => false) {
   const names = await botNames(runner, host)
   const items: BotItem[] = []
-  const closedItems: ClosedItem[] = []
   const failures: Board['failures'] = []
   const failedBots = new Set<string>()
 
@@ -202,8 +193,7 @@ async function readItems(host: HostInfo, runner: Runner, avatars: Avatars, expir
       names.slice(at, at + PARALLEL).map((bot) =>
         listBotItems(runner, bot, host).then(
           (found) => {
-            items.push(...found.items)
-            closedItems.push(...found.closedItems)
+            items.push(...(found.items as BotItem[]))
             if (found.cut) failures.push({ hostId: host.id, bot, reason: t().cutAt(PAGE * MAX_PAGES) })
           },
           (error: unknown) => {
@@ -217,14 +207,20 @@ async function readItems(host: HostInfo, runner: Runner, avatars: Avatars, expir
   return {
     items,
     failures,
-    closedItems,
     readBots: names.filter((name) => !failedBots.has(name)),
     avatars: host.id === 'local' ? await avatars(names).catch(() => ({})) : {}
   }
 }
 
 type ShowResult = Parameters<typeof toItemDetail>[0] & {
-  item?: { status?: unknown; version?: unknown; title?: unknown; owner?: { name?: unknown } }
+  item?: {
+    uid?: unknown
+    lastEventId?: unknown
+    status?: unknown
+    version?: unknown
+    title?: unknown
+    owner?: { name?: unknown }
+  }
 }
 
 export async function showItem(
@@ -474,7 +470,8 @@ export function waitingOnYou(board: Board, now: number): BotItem[] {
 export function attentionLine(
   waiting: readonly BotItem[],
   unread: readonly string[] = [],
-  discoveryError?: string
+  discoveryError?: string,
+  active = 0
 ): {
   text: string
   tone: 'neutral' | 'warning'
@@ -489,12 +486,12 @@ export function attentionLine(
   const partial = missing ? '+' : ''
   if (!waiting.length)
     return {
-      text: `${t().botsLabel} 0${partial}`,
+      text: t().activityCounts(0, active, partial),
       tone: 'neutral',
       tooltip: missing ? t().tooltipIncomplete(missing) : t().tooltipNothing()
     }
   return {
-    text: `${t().botsLabel} ${waiting.length}${partial}`,
+    text: t().activityCounts(waiting.length, active, partial),
     tone: 'warning',
     tooltip: t().tooltipWaiting(t().needYou(waiting.length), bots > 1 ? t().acrossBots(bots) : '', missing)
   }
@@ -547,9 +544,10 @@ const fingerprint = (board: Board) =>
     board.items,
     board.failures,
     board.snoozedHere,
-    board.closedItems,
     board.webhooks,
     board.pollIntervalSec,
+    board.counts,
+    board.closedCountsComplete,
     board.pendingActions
   ])
 
@@ -575,18 +573,63 @@ const STATUS_ITEM = 'needs-you'
 
 export default function activate(
   orca: OrcaWorkerApi,
-  { runner = orcaCli, avatars = botAvatars, interval = setInterval, later = setTimeout, request = fetch } = {}
+  {
+    runner = orcaCli,
+    avatars = botAvatars,
+    interval = setInterval,
+    cancelInterval = clearInterval,
+    later = setTimeout,
+    request = fetch
+  } = {}
 ) {
   let stopped = false
   let pollIntervalSec = 30
   const hooks = new WebhookStore(orca.secrets)
   const pending = pendingTracker(
-    () => void read().catch(log),
+    (row, action, signal) => {
+      if (row.status !== 'done' && row.status !== 'canceled') {
+        void read().catch(log)
+        return
+      }
+      // Closed comments do not appear in open polls. Recheck only this item's authoritative detail.
+      const host = { id: row.hostId, name: row.hostName }
+      const scoped: Runner = (args, ms) => runner(args, ms, signal)
+      void cli<ShowResult>(scoped, showArgs(host, row.number), host)
+        .then(async ({ item }) => {
+          if (signal.aborted || item?.owner?.name !== row.bot) return
+          const next = parseInboxItem(
+            row.bot,
+            { ...item, number: row.number, title: item.title || row.title },
+            Date.now(),
+            host.id,
+            host.name
+          )
+          if (next) {
+            pending.observe([next], new Set([action.actionId]))
+            await poll.emit()
+          }
+        })
+        .catch(() => undefined)
+    },
     () => void poll.emit().catch(log),
     later
   )
   function track(row: InboxItem, action: ActionInput['action'], id: string) {
     if (!stopped && poll.board().selectedHosts.includes(row.hostId)) pending.start(row, action, id)
+  }
+  const closed = closedCatalog(
+    (host, bot) => listBotItems(runner, bot, host, true),
+    (host) => botNames(runner, host)
+  )
+  const flight = new Map<string, { seq: number; host: string; controller: AbortController }>()
+  let sequence = 0
+  function cancelHost(host?: string) {
+    for (const [key, f] of flight)
+      if (host === undefined || host === f.host) {
+        f.controller.abort()
+        flight.delete(key)
+        answering.delete(key)
+      }
   }
   let latest: Board | null = null
   const snapshots = new Map<string, { raw: ShowResult; fetchedAt: number }>()
@@ -662,9 +705,12 @@ export default function activate(
     }
     for (const row of board.items)
       counts[row.status === 'needs_you' ? 'needsYou' : row.status === 'in_progress' ? 'inProgress' : row.status]++
-    for (const row of board.closedItems ?? []) counts[row.status]++
+    const history = closed.counts(board.selectedHosts)
+    board.closedCountsComplete = history.complete
+    counts.done = history.done
+    counts.canceled = history.canceled
     board.counts = counts
-    pending.observe([...board.items, ...(board.closedItems ?? [])])
+
     board.pendingActions = pending.list()
     board.pollIntervalSec = pollIntervalSec
     if (snapshots.size) {
@@ -711,13 +757,16 @@ export default function activate(
             ])
           ].join('\n')
         )
-      : attentionLine(waiting, unread, discoveryError)
-    if (!allUnavailable)
-      line.text = t().activityCounts(waiting.length, counts.inProgress, unread.length || discoveryError ? '+' : '')
+      : attentionLine(
+          waiting,
+          unread,
+          discoveryError,
+          board.items.filter((i) => i.status === 'in_progress' && !isSnoozed(i, now)).length
+        )
     const print = fingerprint(board)
     if (print !== shown) {
       shown = print
-      orca.panels.post('board.changed', board)
+      orca.panels.post('board.changed', bridgeBoard(board, POST_BYTES))
     }
     const note = notificationOf(newItems)
     const status = JSON.stringify(line)
@@ -754,7 +803,13 @@ export default function activate(
         calls.delete(call)
       }
     }
-    return loadHost(host, guarded, avatars, 14_000, signal)
+    const baseline = new Set(pending.list().map((a) => a.actionId))
+    const result = await loadHost(host, guarded, avatars, 14000, signal)
+    if (!signal.aborted && !stopped) {
+      pending.observe(result.items, baseline)
+      pending.reconcile(host.id, result.items, result.failures, baseline)
+    }
+    return result
   }
   const poll = hostPoller(
     orca.storage,
@@ -764,6 +819,8 @@ export default function activate(
     (id) => {
       known.delete(id)
       pending.remove(id)
+      cancelHost(id)
+      closed.clear()
     },
     log
   )
@@ -786,27 +843,31 @@ export default function activate(
     const seconds =
       typeof value === 'number' && Number.isFinite(value) ? Math.max(5, Math.min(300, Math.round(value))) : 30
     if (!pollTimer || seconds !== pollIntervalSec) {
-      clearInterval(pollTimer)
+      cancelInterval(pollTimer)
       pollIntervalSec = seconds
       pollTimer = interval(() => void read().catch(log), seconds * 1000)
     }
     await read()
   }
   void applySettings().catch(log)
-  orca.settings.onDidChange(() => void applySettings().catch(log))
+  const settingsSubscription = orca.settings.onDidChange(() => void applySettings().catch(log))
   let settle: ReturnType<typeof setTimeout> | undefined
-  orca.events.on('agent.status.changed', () => {
+  const eventSubscription = orca.events.on('agent.status.changed', () => {
     clearTimeout(settle)
     settle = later(() => void read().catch(log), SETTLE_MS)
   })
 
   function handle<K extends keyof PluginRequests>(
     name: K,
-    respond: (input: PluginRequestInput<K>) => PluginRequestOutput<K> | Promise<PluginRequestOutput<K>>
+    respond: (
+      input: PluginRequestInput<K>,
+      signal: AbortSignal
+    ) => PluginRequestOutput<K> | Promise<PluginRequestOutput<K>>
   ) {
-    orca.panels.handle(name, async (input) => {
+    orca.panels.handle(name, async (input, ctx) => {
       try {
-        return await respond(input)
+        const value = await respond(input, ctx?.signal ?? new AbortController().signal)
+        return isBoard(value) ? (bridgeBoard(value) as PluginRequestOutput<K>) : value
       } catch (error) {
         throw new Error(redactUrls(error))
       }
@@ -829,142 +890,228 @@ export default function activate(
     await poll.select(hostIds)
     return latest && poll.matchesSelection(latest.selectedHosts) ? latest : poll.board()
   })
-  function findRow(hostId: string, number: number) {
-    const b = poll.board()
-    return [...b.items, ...(b.closedItems ?? [])].find((i) => i.number === number && i.hostId === hostId)
+  function currentBoard() {
+    return latest && poll.matchesSelection(latest.selectedHosts) ? latest : poll.board()
   }
+  handle('items.closed', async (query = {}) => {
+    await poll.ready
+    const ids = poll.board().selectedHosts.filter((id) => !query.hostIds || query.hostIds.includes(id))
+    const resolved = await Promise.allSettled(ids.map((id) => poll.resolve(id)))
+    const hosts = resolved.flatMap((r) => (r.status === 'fulfilled' ? [r.value] : []))
+    const metadata = await hooks.metadata([], ids).catch(() => [])
+    const configured = new Set(metadata.filter((m) => m.configured).map(botKey))
+    const page = await closed.page(
+      query,
+      hosts,
+      configured,
+      resolved.some((r) => r.status === 'rejected')
+    )
+    await poll.emit().catch(log)
+    return page
+  })
   handle('webhook.save', async ({ hostId, bot, url }) => {
-    const b = poll.board()
-    if (!b.selectedHosts.includes(hostId) || !safeValue(bot)) throw new Error('Unknown bot')
-    await poll.resolve(hostId, true)
+    if (url !== '') {
+      if (!latest) await read()
+      const b = currentBoard()
+      if (
+        !b.selectedHosts.includes(hostId) ||
+        !bot?.trim() ||
+        !(
+          b.hosts.find((h) => h.id === hostId)?.readBots?.includes(bot) ||
+          b.failures.some((f) => f.hostId === hostId && !f.wholeHost && f.bot === bot)
+        )
+      )
+        throw new Error(t().webhook.unknown)
+    }
     await hooks.save(hostId, bot, url)
     if (!latest) return read()
     await poll.emit()
-    return latest ?? poll.board()
+    return currentBoard()
   })
-  handle('item.action', async (input) => {
-    try {
-      const row = findRow(input.hostId ?? 'local', input.number)
-      if (!row || row.bot !== input.bot) throw new Error('Unknown item')
-      const url = await hooks.lookup(row.hostId, row.bot)
-      if (!url) throw new Error('Webhook unavailable')
-      const id = await deliver(url, actionPayload(row, input), request)
-      track(row, input.action, id)
-      await poll.emit().catch(log)
-      return { sent: true, actionId: id }
-    } catch (error) {
-      return { sent: false, error: redactUrls(error) }
-    }
-  })
-  handle('item.answer', async ({ number, answers, expectedVersion, expectedQuestionEventId, hostId = 'local' }) => {
-    const key = itemKey(hostId, number)
-    if (answering.has(key)) return { sent: false, reason: t().answerInFlight, error: t().answerInFlight }
-    answering.add(key)
-    try {
-      const previous = await answered()
-      const board = poll.board()
-      let candidate = board.items.find((item) => item.key === key)
-      let preflight: ShowResult | undefined
-      if (!candidate && hostId === 'local') {
-        preflight = await cli<ShowResult>(runner, showArgs(LOCAL, number))
-        const item = preflight.item
-        if (item?.status === 'needs_you' && typeof item.owner?.name === 'string') {
-          const parsed = parseInboxItem(
-            item.owner.name,
-            { ...item, number, title: item.title || String(number) },
-            Date.now(),
-            hostId,
-            LOCAL.name
-          )
-          if (parsed?.status === 'needs_you') candidate = parsed
+  async function receipt(key: string, question: string) {
+    await write(async () => {
+      unpersisted[key] = { question, at: Date.now() }
+      const stored = await storedAnswers().catch(() => null)
+      if (!stored) return
+      const sent = { ...stored, ...unpersisted }
+      // Prune only hosts with a complete snapshot. Offline and unselected hosts keep their receipts.
+      if (latest) {
+        const questions = new Map(poll.board().items.map((i) => [i.key, i.questionId]))
+        for (const [storedKey, receipt] of Object.entries(sent)) {
+          if (poll.completeAt(hostOfKey(storedKey)) > receipt.at && questions.get(storedKey) !== receipt.question)
+            delete sent[storedKey]
         }
       }
-      const row = candidate
+      // This delivery always wins over an older polling snapshot used for pruning.
+      sent[key] = unpersisted[key]
+      try {
+        await orca.storage.set(ANSWERS_KEY, sent)
+        savedAnswers = sent
+        for (const persisted of Object.keys(unpersisted)) delete unpersisted[persisted]
+      } catch (error) {
+        orca.log(messageOf(error))
+      }
+    })
+  }
+  type Reply = { question: string; reply: string; selectedOption?: string }
+  async function sendAction(
+    input: ActionInput,
+    caller: AbortSignal,
+    replies?: Reply[]
+  ): Promise<AnswerResult & { actionId?: string }> {
+    const { hostId = 'local', number, action, expectedVersion } = input
+    const key = itemKey(hostId, number)
+    if (flight.has(key)) return { sent: false, reason: t().answerInFlight, error: t().answerInFlight }
+    const seq = ++sequence,
+      controller = new AbortController()
+    flight.set(key, { seq, controller, host: hostId })
+    answering.add(key)
+    const signal = AbortSignal.any([caller, controller.signal, AbortSignal.timeout(40000)])
+    const guarded: Runner = (args, timeout) => {
+      signal.throwIfAborted()
+      return runner(args, timeout, signal)
+    }
+    const stale = () => {
+      void read().catch(log)
+      return { sent: false, stale: true, error: t().questionChanged, reason: t().questionChanged }
+    }
+    let webhookBoundary = !replies
+    try {
+      const board = poll.board()
+      if (!board.selectedHosts.includes(hostId)) {
+        const reason = hostId === 'local' ? t().webhook.unknown : t().remoteReadOnly
+        return { sent: false, reason, error: reason }
+      }
+      const row = board.items.find((r) => r.key === key)
+      if (input.bot && row && input.bot !== row.bot) throw new WebhookFailure(t().webhook.unknown)
+      const host = await poll.resolve(hostId)
       const snapshot = row && snapshots.get(snapshotKey(row))
       if (row) snapshots.delete(snapshotKey(row))
+      const expectedQuestion =
+        input.expectedQuestionEventId === undefined ? row?.questionId : input.expectedQuestionEventId
       const fresh =
+        row &&
         snapshot &&
         matches(snapshot.raw, row) &&
-        !board.failures.some((f) => f.hostId === row.hostId && (f.wholeHost || f.bot === row.bot)) &&
+        !board.failures.some((f) => f.hostId === hostId && (f.wholeHost || f.bot === row.bot)) &&
         Date.now() - snapshot.fetchedAt <= FRESH_DETAIL_MS &&
-        expectedQuestionEventId &&
-        expectedQuestionEventId === snapshot.raw.item?.question?.eventId &&
-        expectedVersion !== undefined &&
-        expectedVersion === snapshot.raw.item?.version
-      const url = row && (await hooks.lookup(hostId, row.bot))
-      if (!url && hostId !== 'local') return { sent: false, reason: t().remoteReadOnly, error: t().remoteReadOnly }
-      let id = 'act_' + randomUUID()
-      let result: AnswerResult
-      if (url && row) {
-        if (expectedQuestionEventId !== undefined && (expectedQuestionEventId ?? '') !== (row.questionId ?? ''))
-          return { sent: false, stale: true, error: t().questionChanged }
-        if (row.questionId && previous[key]?.question === row.questionId)
-          return { sent: false, error: t().alreadyAnswered(row.bot) }
-        if (!answers.length || answers.some((a) => !a.question?.trim() || !a.reply?.trim()))
-          return { sent: false, error: t().pickAnAnswer }
-        const payload = actionPayload(row, {
-          bot: row.bot,
-          number,
-          action: 'answer_decision',
-          expectedVersion,
-          decisionQuestion: answers.map((a) => a.question).join('\n'),
-          replyText: answers.map((a) => a.reply).join('\n')
-        })
-        id = await deliver(url, payload, request)
-        result = { sent: true, question: row.questionId ?? '', deliveryOnly: true }
-      } else
-        result = await answerItem(
-          runner,
-          number,
-          answers,
-          previous[key]?.question ?? null,
-          expectedQuestionEventId,
-          process.env,
-          fresh ? snapshot.raw : preflight
+        expectedVersion != null &&
+        expectedVersion === row.version &&
+        !!expectedQuestion &&
+        expectedQuestion === row.questionId
+      const target = row?.bot || input.bot
+      let url = target ? await hooks.lookup(hostId, target) : undefined
+      webhookBoundary ||= !!url
+      if (hostId !== 'local' && !url && replies)
+        return { sent: false, error: t().remoteReadOnly, reason: t().remoteReadOnly }
+      if (!url && !replies) throw new WebhookFailure(t().webhook.unavailable)
+      let verified: InboxItem | null = row ?? null
+      let raw: ShowResult | undefined
+      if (action === 'answer_decision' || !verified) {
+        raw = fresh ? snapshot!.raw : await cli<ShowResult>(guarded, showArgs(host, number), host)
+        const detail = raw.item
+        if (!detail || typeof detail.owner?.name !== 'string' || (target && detail.owner.name !== target))
+          return stale()
+        verified = parseInboxItem(
+          detail.owner.name,
+          { ...detail, number, title: detail.title || row?.title || String(number) },
+          Date.now(),
+          hostId,
+          host.name
         )
-      if (result.stale) {
-        void read().catch(log)
-        return result
+        if (
+          !verified ||
+          (action === 'answer_decision' &&
+            (verified.status !== 'needs_you' ||
+              (expectedQuestion !== undefined && (expectedQuestion ?? '') !== (verified.questionId ?? ''))))
+        )
+          return stale()
+        if (!target) {
+          url = await hooks.lookup(hostId, verified.bot)
+          webhookBoundary ||= !!url
+        }
       }
-      if (result.sent && row) track(row, 'answer_decision', id)
-      if (result.sent && result.question) {
-        const question = result.question
-        await write(async () => {
-          unpersisted[key] = { question, at: Date.now() }
-          const stored = await storedAnswers().catch(() => null)
-          if (!stored) return
-          const sent = { ...stored, ...unpersisted }
-          // Prune only hosts with a complete snapshot. Offline and unselected hosts keep their receipts.
-          if (latest) {
-            const questions = new Map(poll.board().items.map((i) => [i.key, i.questionId]))
-            for (const [storedKey, receipt] of Object.entries(sent)) {
-              if (poll.completeAt(hostOfKey(storedKey)) > receipt.at && questions.get(storedKey) !== receipt.question)
-                delete sent[storedKey]
-            }
-          }
-          // This delivery always wins over an older polling snapshot used for pruning.
-          sent[key] = unpersisted[key]
-          try {
-            await orca.storage.set(ANSWERS_KEY, sent)
-            savedAnswers = sent
-            for (const persisted of Object.keys(unpersisted)) delete unpersisted[persisted]
-          } catch (error) {
-            orca.log(messageOf(error))
-          }
+      if (!verified) throw new WebhookFailure(t().webhook.unknown)
+      const previous = action === 'answer_decision' ? (await answered())[key]?.question : null
+      if (verified.questionId && previous === verified.questionId)
+        throw new WebhookFailure(t().alreadyAnswered(verified.bot))
+      let result: AnswerResult, actionId: string
+      signal.throwIfAborted()
+      if (!url && replies && hostId === 'local') {
+        result = await answerItem(guarded, number, replies, previous ?? null, expectedQuestion, process.env, raw)
+        actionId = 'act_' + randomUUID()
+      } else {
+        if (!url) throw new WebhookFailure(t().webhook.unavailable)
+        const fields = { ...input, expectedVersion: action === 'answer_decision' ? verified.version : expectedVersion }
+        const pairs = replies?.map(({ question, reply, selectedOption }) => {
+          if (
+            !question?.trim() ||
+            !reply?.trim() ||
+            question.length > 4000 ||
+            reply.length > 4000 ||
+            (selectedOption !== undefined && selectedOption !== reply)
+          )
+            throw new WebhookFailure(t().webhook.text)
+          return { question, selected_option: selectedOption ?? null, reply_text: selectedOption ? null : reply }
         })
-        if (latest) await poll.emit().catch(log)
+        if (pairs) {
+          if (!pairs.length) throw new WebhookFailure(t().pickAnAnswer)
+          fields.decisionQuestion = pairs[0]!.question
+          fields.selectedOption = pairs[0]!.selected_option ?? undefined
+          fields.replyText = pairs[0]!.reply_text ?? undefined
+        }
+        if (action === 'answer_decision') {
+          const decisions = verified.decisions ?? []
+          // The panel renders Markdown labels as plain text. Compare their displayed form.
+          const submitted = pairs ?? [
+            { question: fields.decisionQuestion ?? '', selected_option: fields.selectedOption }
+          ]
+          for (const entry of submitted) {
+            const decision = decisions.find((d) => plainText(d.question) === plainText(entry.question))
+            if (decisions.length && !decision) return stale()
+            if (
+              entry.selected_option &&
+              decision &&
+              !decision.replies.some((r) => plainText(r.label) === plainText(entry.selected_option!))
+            )
+              return stale()
+          }
+        }
+        const payload = actionPayload(verified, fields, pairs)
+        actionId = await deliver(url, payload, request, undefined, undefined, signal)
+        result = {
+          sent: true,
+          deliveryOnly: false,
+          question: action === 'answer_decision' ? (verified.questionId ?? '') : undefined
+        }
       }
-      // the bot picks it up within seconds: read again soon to reflect any real Orca status transition
-      if (result.sent && !result.question) await poll.emit().catch(log)
-      return result
+      if (signal.aborted || flight.get(key)?.seq !== seq) throw new WebhookFailure(t().webhook.aborted)
+      if (result.sent) {
+        track(verified, action, actionId)
+        if (result.question) await receipt(key, result.question)
+        closed.clear()
+        await poll.emit().catch(log)
+      }
+      return { ...result, actionId: result.sent ? actionId : undefined }
     } catch (error) {
-      const reason = redactUrls(error)
+      const reason = signal.aborted
+        ? t().webhook.aborted
+        : webhookBoundary && !(error instanceof WebhookFailure)
+          ? t().webhook.network
+          : redactUrls(error) || t().webhook.network
       return { sent: false, reason, error: reason }
     } finally {
-      detailRequests.delete(key)
-      answering.delete(key)
+      if (flight.get(key)?.seq === seq) {
+        flight.delete(key)
+        answering.delete(key)
+        detailRequests.delete(key)
+      }
     }
-  })
+  }
+  handle('item.action', (input, signal) => sendAction(input, signal))
+  handle('item.answer', ({ answers, ...input }, signal) =>
+    sendAction({ ...input, bot: '', action: 'answer_decision' }, signal, answers)
+  )
   handle('item.snooze', async ({ number, until, hostId }) => {
     const host = await poll.resolve(hostId, true)
     await write(async () => {
@@ -1003,9 +1150,19 @@ export default function activate(
         )
           return
         // Retain only the fields needed by answerItem, never the description or event history.
-        const { status, version, title, owner, question } = raw.item!
+        const { status, version, title, owner, question, lastEventId, uid } = raw.item!
         snapshots.set(snapshotKey(row), {
-          raw: { item: { status, version, title, owner, question: { eventId: question?.eventId } } },
+          raw: {
+            item: {
+              status,
+              version,
+              title,
+              owner,
+              lastEventId,
+              uid,
+              question: { eventId: question?.eventId, decisions: question?.decisions }
+            }
+          },
           fetchedAt: Date.now()
         })
       })
@@ -1025,8 +1182,12 @@ export default function activate(
   })
   stopWorker = () => {
     stopped = true
-    clearInterval(pollTimer)
+    cancelInterval(pollTimer)
     clearTimeout(settle)
+    settingsSubscription?.dispose()
+    eventSubscription?.dispose()
+    cancelHost()
+    closed.clear()
     pending.remove()
   }
   return { refresh: read, dispose: stopWorker }

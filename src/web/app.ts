@@ -30,6 +30,13 @@ import {
   type HostChip
 } from './view'
 
+export function requestPanelAction<K extends 'item.answer' | 'item.action'>(
+  name: K,
+  input: import('orca/host').PluginRequestInput<K>
+) {
+  return orca.plugin.request(name, input, { timeoutMs: 45000 })
+}
+
 const REFRESH_EVERY_MS = 3 * 60_000
 const SEEN_KEY = 'seen'
 /** How long a reply sent from a row can still be taken back. */
@@ -497,12 +504,13 @@ function Detail({
     busy.current = true
     onDelivery('sending')
     try {
-      const answer = await orca.plugin.request('item.answer', {
+      const answer = await requestPanelAction('item.answer', {
         number: item.number,
         hostId: item.hostId,
         answers: decisions.map((decision, index) => ({
           question: plainText(decision.question),
-          reply: replyOf(index)
+          reply: replyOf(index),
+          ...(!typed[index]?.trim() && { selectedOption: picked[index] })
         })),
         expectedVersion: state.detail.version,
         expectedQuestionEventId: state.detail.questionEventId
@@ -561,7 +569,7 @@ function Detail({
   const actions = html`<div class="actions">${chat}${!snoozable ? null : later}</div>
     ${openNote ? html`<p class=${openNote.error ? 'note error' : 'note muted'} role="status">${openNote.text}</p>` : null}
     ${remote && item.status === 'needs_you' ? html`<p class="note remote-note">${t().remoteReadOnly}</p>` : null}`
-  const badges = html`${hostName ? html`<${HostBadge} name=${hostName} remote=${item.hostId !== 'local'} />` : null}${
+  const badges = html`${hostName ? html`<${HostBadge} name=${hostName} remote=${remote} />` : null}${
     remote ? html`<span class="read-only">${strings.readOnly}</span>` : null
   }`
   const header = html`<p class="who">
@@ -820,9 +828,7 @@ function Row({
               : expanded
                 ? null
                 : hostName
-                  ? html`<span class="meta"
-                      ><${HostBadge} name=${hostName} remote=${item.hostId !== 'local'} />${line}</span
-                    >`
+                  ? html`<span class="meta"><${HostBadge} name=${hostName} remote=${remote} />${line}</span>`
                   : line
         }
       </span>
@@ -904,7 +910,7 @@ function Row({
                               ? html`<button
                                   class="icon-button small send"
                                   onClick=${onQuick}
-                                  data-tip=${item.webhookConfigured ? strings.webhookDelivery : strings.replyTip(quickReply.label, item.bot)}
+                                  data-tip=${item.webhookConfigured ? strings.webhookDelivery + ' · ' + quickReply.label : strings.replyTip(quickReply.label, item.bot)}
                                   aria-label=${item.webhookConfigured ? strings.send(quickReply.label) : strings.replyLabel(quickReply.label, item.bot)}
                                 >
                                   <${Icon} name="check" size=${14} />
@@ -1181,10 +1187,12 @@ export function App() {
     delete timers.current[key]
     setQuick((all) => ({ ...all, [key]: 'sending' }))
     try {
-      const answer = await orca.plugin.request('item.answer', {
+      const answer = await requestPanelAction('item.answer', {
         number: item.number,
         hostId: item.hostId,
-        answers: [{ question: item.quickReply!.question, reply: item.quickReply!.label }],
+        answers: [
+          { question: item.quickReply!.question, reply: item.quickReply!.label, selectedOption: item.quickReply!.label }
+        ],
         expectedVersion: item.version,
         expectedQuestionEventId: item.questionId ?? ''
       })

@@ -246,7 +246,7 @@ test('the first read notifies nothing; later, one arrival names its bot and seve
   })
   assert.equal(notificationOf([]), null)
   assert.deepEqual(attentionLine([a, b]), {
-    text: 'Bots 2',
+    text: 'À traiter 2 · En cours 0',
     tone: 'warning',
     tooltip: "Bot Inbox : 2 cartes t'attendent chez 2 bots"
   })
@@ -268,7 +268,7 @@ test('an unreadable bot keeps its items known, so its answer is no flood, and th
   assert.deepEqual([...known.keys()], [1, 2])
   assert.deepEqual(arrivals(known, [a, b]), [])
   assert.deepEqual(attentionLine([a], ['Broken']), {
-    text: 'Bots 1+',
+    text: 'À traiter 1+ · En cours 0+',
     tone: 'warning',
     tooltip: "Bot Inbox : 1 carte t'attend\nBroken illisible"
   })
@@ -525,7 +525,7 @@ test('on an English machine the bot gets its answer in English, and the status b
     const a = item({ number: 1, bot: 'Cofounder', title: 'Pick' })
     const b = item({ number: 2, bot: 'Release Manager' })
     assert.deepEqual(attentionLine([a, b], ['Broken']), {
-      text: 'Bots 2+',
+      text: '2+ need you · 0+ active',
       tone: 'warning',
       tooltip: 'Bot Inbox: 2 items need you across 2 bots\nBroken unreadable'
     })

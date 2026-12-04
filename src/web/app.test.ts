@@ -634,7 +634,9 @@ for (const language of ['en', 'fr'] as const)
         await until(() => !root.querySelector<HTMLButtonElement>('.send-answer')!.disabled)
         click('.send-answer')
         await until(() => !!root.querySelector('.detail .sent'))
-        assert.deepEqual(sent('item.answer')[0]!.answers, [{ question: 'Go ahead?', reply: 'Yes' }])
+        assert.deepEqual(sent('item.answer')[0]!.answers, [
+          { question: 'Go ahead?', reply: 'Yes', selectedOption: 'Yes' }
+        ])
         assert.equal(root.querySelector('.delivery-only'), null)
       }
     )
@@ -1115,6 +1117,8 @@ test('a configured remote bot accepts a panel answer and retains its remote host
     boardOf([row]),
     { 'item.show': () => detailOf(row), 'item.answer': () => ({ sent: true }) },
     async ({ root, click, sent }) => {
+      assert.match(root.querySelector('.quickbar .send')!.getAttribute('data-tip')!, /Merge now/)
+      assert.ok(!root.querySelector('.host-badge')!.getAttribute('title')!.includes('read-only'))
       click('button.item')
       await until(() => !!root.querySelector('.detail .reply'))
       assert.equal(root.querySelector('.read-only, .remote-note'), null)

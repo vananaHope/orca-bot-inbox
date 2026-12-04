@@ -3,7 +3,7 @@ import type { Board, HostInfo } from '../protocol.ts'
 import { redactUrls } from './redact.ts'
 import { t } from '../i18n.ts'
 
-type HostRead = Pick<Board, 'items' | 'closedItems' | 'avatars' | 'failures'> & Pick<HostInfo, 'readBots'>
+type HostRead = Pick<Board, 'items' | 'avatars' | 'failures'> & Pick<HostInfo, 'readBots'>
 type Snapshot = HostRead & { error?: string; at: number }
 const CATALOG_TTL = 90_000
 const local: HostInfo = { id: 'local', name: 'local' }
@@ -102,7 +102,6 @@ export function hostPoller(
     return {
       hosts,
       selectedHosts: [...selected],
-      closedItems: active.flatMap((s) => s.closedItems ?? []),
       items: active.flatMap((s) =>
         s.items.map((item) =>
           item.hostId === 'local' && item.hostName !== catalog[0]!.name ? { ...item, hostName: catalog[0]!.name } : item
@@ -138,7 +137,6 @@ export function hostPoller(
         const error = redactUrls(failure)
         snapshot = {
           items: host.id === 'local' ? (previous?.items ?? []) : [],
-          closedItems: host.id === 'local' ? previous?.closedItems : [],
           avatars: previous?.avatars ?? {},
           at: previous?.at ?? 0,
           error,
@@ -219,5 +217,5 @@ export function hostPoller(
     const snapshot = snapshots.get(id)
     return snapshot && !snapshot.failures.length ? snapshot.at : 0
   }
-  return { refresh, select, resolve, emit, completeAt, board, matchesSelection }
+  return { ready: initialized, refresh, select, resolve, emit, completeAt, board, matchesSelection }
 }

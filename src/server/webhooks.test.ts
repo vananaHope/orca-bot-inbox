@@ -1,3 +1,5 @@
+import { spawnSync } from 'node:child_process'
+import { t } from '../i18n'
 import { test, assert } from 'orca/testing'
 import { item } from '../test-fixtures'
 import { actionPayload, buildWebhookSetupCommand, deliver, redactUrls, validateUrl, WebhookStore } from './webhooks'
@@ -84,7 +86,7 @@ test('action validation enforces state, required text, limits and nulls for unus
     null
   )
 })
-test('delivery retries transport failures and transient HTTP with identical payloads, ids and fresh 15s deadlines', async () => {
+test('delivery retries transport failures and transient HTTP with identical payloads, ids and fresh 8s deadlines', async () => {
   const payload = actionPayload(item({ number: 1 }), { bot: 'CEO', number: 1, action: 'done' })
   for (const status of [0, 408, 429, 500, 503, 400, 401, 403, 404]) {
     const delays: number[] = [],
@@ -97,7 +99,7 @@ test('delivery retries transport failures and transient HTTP with identical payl
           assert.equal(init?.body, JSON.stringify(payload))
           assert.equal(new Headers(init?.headers).get('x-orca-bot-inbox-action'), payload.action_id)
           assert.equal(init?.redirect, 'manual')
-          if (!status) throw new Error('https://example.org/private')
+          if (!status) throw new Error('private-path %2Fprivate https://example.org/private')
           return new Response(null, { status })
         },
         async (ms) => {
@@ -108,11 +110,11 @@ test('delivery retries transport failures and transient HTTP with identical payl
           return new AbortController().signal
         }
       ),
-      status ? /Webhook HTTP/ : /\[redacted-url\]/
+      status ? new RegExp(String(status)) : (e: unknown) => e instanceof Error && e.message === t().webhook.network
     )
     const retry = [0, 408, 429, 500, 503].includes(status)
-    assert.deepEqual(delays, retry ? [600, 1800] : [])
-    assert.deepEqual(timeouts, retry ? [15000, 15000, 15000] : [15000])
+    assert.deepEqual(delays, retry ? [500, 1500] : [])
+    assert.deepEqual(timeouts, retry ? [8000, 8000, 8000] : [8000])
   }
 })
 
@@ -154,4 +156,88 @@ test('pending actions refresh on four absolute delays, time out at 120s and rele
   pending.start(row, 'comment', 'act_5')
   pending.remove()
   assert.equal(timers.size, 0)
+})
+
+test('escaped host and bot components cannot collide and one corrupt entry is isolated', async () => {
+  let data = '{"bad":false}'
+  let corrupt = false,
+    deleted = false
+  const store = new WebhookStore({
+    get: async () => {
+      if (corrupt) throw Error('keyring')
+      return data
+    },
+    set: async (_, v) => {
+      data = v
+    },
+    delete: async () => {
+      deleted = true
+    }
+  })
+  await store.save('a::b', 'c', 'https://example.org/one')
+  await store.save('a', 'b::c', 'https://example.org/two')
+  data = JSON.stringify({ ...JSON.parse(data), broken: 'invalid' })
+  assert.equal(await store.lookup('a::b', 'c'), 'https://example.org/one')
+  assert.equal(await store.lookup('a', 'b::c'), 'https://example.org/two')
+  const meta = await store.metadata([
+    { hostId: 'a', bot: '' },
+    { hostId: 'a', bot: 'b::c' }
+  ])
+  assert.equal(meta.length, 1)
+  assert.equal(meta[0]?.configured, true)
+  corrupt = true
+  assert.equal(await store.lookup('a', 'b::c'), undefined)
+  await store.save('a', 'b::c', '')
+  assert.equal(deleted, true)
+})
+test('supported shells round trip one trigger and literal bot names to a native command', () => {
+  const bash =
+    process.platform === 'win32' && spawnSync('bash', ['--version']).status !== 0
+      ? 'C:/Program Files/Git/bin/bash.exe'
+      : 'bash'
+  for (const shell of [bash, 'zsh', 'pwsh']) {
+    if (spawnSync(shell, ['--version']).status !== 0) continue
+    for (const bot of ['CEO', "--a'b $name; 메모"]) {
+      const command = buildWebhookSetupCommand(bot, shell === 'pwsh')
+      const capture = command.replace(/^orca /, "node -e 'console.log(JSON.stringify(process.argv.slice(1)))' -- ")
+      const run = spawnSync(
+        shell,
+        shell === 'pwsh' ? ['-NoProfile', '-NonInteractive', '-Command', capture] : ['-c', capture],
+        { encoding: 'utf8', timeout: 15000 }
+      )
+      assert.equal(run.status, 0, run.stderr)
+      const args: string[] = JSON.parse(run.stdout.trim())
+      assert.deepEqual(args.slice(0, 6), [
+        'automations',
+        'create',
+        '--bot=' + bot,
+        '--name',
+        'Bot Inbox Actions',
+        '--on'
+      ])
+      assert.match(args[6]!, /^webhook.call where="body.source = orca-bot-inbox" subject-from=body.action_id pick=/)
+      assert.equal(args[7], '--runs-in')
+      assert.match(args.at(-1)!, /DO NOT execute/)
+    }
+  }
+})
+test('a canceled backoff never issues another POST or leaks its abort reason', async () => {
+  const control = new AbortController()
+  let calls = 0
+  const payload = actionPayload(item({ number: 1 }), { bot: 'CEO', number: 1, action: 'done' })
+  const pending = deliver(
+    'https://example.org/private',
+    payload,
+    async () => {
+      calls++
+      return new Response(null, { status: 429 })
+    },
+    undefined,
+    undefined,
+    control.signal
+  )
+  await new Promise((r) => setImmediate(r))
+  control.abort('secret abort reason')
+  await assert.rejects(pending, (e) => e instanceof Error && e.message === t().webhook.aborted)
+  assert.equal(calls, 1)
 })

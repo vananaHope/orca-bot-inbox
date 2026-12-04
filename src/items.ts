@@ -286,13 +286,16 @@ export function parseInboxItem(
   const waitsOn = status === 'waiting' ? text(raw.wait?.text) : null
   const createdAt = typeof raw.createdAt === 'number' ? raw.createdAt : now
   const links = Array.isArray(raw.links) ? raw.links : []
+  const workerIds = new Set<string>()
   const workers = (
     Array.isArray(raw.workers)
       ? raw.workers
       : links.filter((link) => link?.kind === 'dispatch' || link?.kind === 'worker')
   ).flatMap((worker) => {
-    const id = text(worker?.id) ?? text(worker?.ref)
-    return id ? [{ id, title: text(worker.title), state: text(worker.state) }] : []
+    const id = text(worker?.latest) ?? text(worker?.id) ?? text(worker?.ref)
+    if (!id || workerIds.has(id)) return []
+    workerIds.add(id)
+    return [{ id, title: text(worker.title), state: text(worker.state) }]
   })
   return {
     uid: text(raw.uid),
