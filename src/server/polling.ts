@@ -1,8 +1,9 @@
 import type { OrcaWorkerApi } from 'orca/worker'
 import type { Board, HostInfo } from '../protocol.ts'
+import { redactUrls } from './redact.ts'
 import { t } from '../i18n.ts'
 
-type HostRead = Pick<Board, 'items' | 'avatars' | 'failures'> & Pick<HostInfo, 'readBots'>
+type HostRead = Pick<Board, 'items' | 'closedItems' | 'avatars' | 'failures'> & Pick<HostInfo, 'readBots'>
 type Snapshot = HostRead & { error?: string; at: number }
 const CATALOG_TTL = 90_000
 const local: HostInfo = { id: 'local', name: 'local' }
@@ -57,7 +58,7 @@ export function hostPoller(
         discoveryError = undefined
       })
       .catch((error) => {
-        discoveryError = t().discoveryFailed(error instanceof Error ? error.message : String(error))
+        discoveryError = t().discoveryFailed(redactUrls(error))
       })
       .finally(() => {
         discovering = undefined
@@ -101,6 +102,7 @@ export function hostPoller(
     return {
       hosts,
       selectedHosts: [...selected],
+      closedItems: active.flatMap((s) => s.closedItems ?? []),
       items: active.flatMap((s) =>
         s.items.map((item) =>
           item.hostId === 'local' && item.hostName !== catalog[0]!.name ? { ...item, hostName: catalog[0]!.name } : item
@@ -133,16 +135,17 @@ export function hostPoller(
       } catch (failure) {
         if (version !== generation) return
         const previous = snapshots.get(host.id)
-        const error = failure instanceof Error ? failure.message : String(failure)
+        const error = redactUrls(failure)
         snapshot = {
           items: host.id === 'local' ? (previous?.items ?? []) : [],
+          closedItems: host.id === 'local' ? previous?.closedItems : [],
           avatars: previous?.avatars ?? {},
           at: previous?.at ?? 0,
           error,
           failures: [{ hostId: host.id, bot: host.name, wholeHost: true, reason: error }]
         }
         snapshots.set(host.id, snapshot)
-        if (host.id === 'local' && selected.length === 1 && !previous?.at) throw failure
+        if (host.id === 'local' && selected.length === 1 && !previous?.at) throw new Error(error)
       }
       if (version !== generation) return
       loadedAt = Date.now()

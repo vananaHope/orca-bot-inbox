@@ -487,7 +487,7 @@ function Detail({
   const replyOf = (index: number) => (typed[index]?.trim() ? typed[index]!.trim() : (picked[index] ?? ''))
   // the panel delivers a handoff for the displayed question; Orca's own chat stays one press away
   const deliveredPending = item.status === 'needs_you' && item.answeredAt !== null
-  const remote = item.hostId !== 'local'
+  const remote = item.hostId !== 'local' && !item.webhookConfigured
   const canAnswer =
     decisions.length > 0 && item.status === 'needs_you' && detailFresh && sending !== 'sent' && !deliveredPending
   const ready = canAnswer && decisions.every((_, index) => replyOf(index))
@@ -532,7 +532,9 @@ function Detail({
           >
             <span class="truncate">${sending === 'sending' ? strings.sending : strings.send(single)}</span>
           </button>
-          <p class="note muted delivery-only">${strings.deliveryOnly}</p>
+          <p class="note muted delivery-only">
+            ${item.webhookConfigured ? strings.webhookDelivery : strings.deliveryOnly}
+          </p>
         </div>`
       : null
   const copy = decisions
@@ -559,7 +561,7 @@ function Detail({
   const actions = html`<div class="actions">${chat}${!snoozable ? null : later}</div>
     ${openNote ? html`<p class=${openNote.error ? 'note error' : 'note muted'} role="status">${openNote.text}</p>` : null}
     ${remote && item.status === 'needs_you' ? html`<p class="note remote-note">${t().remoteReadOnly}</p>` : null}`
-  const badges = html`${hostName ? html`<${HostBadge} name=${hostName} remote=${remote} />` : null}${
+  const badges = html`${hostName ? html`<${HostBadge} name=${hostName} remote=${item.hostId !== 'local'} />` : null}${
     remote ? html`<span class="read-only">${strings.readOnly}</span>` : null
   }`
   const header = html`<p class="who">
@@ -782,7 +784,7 @@ function Row({
   const lead = [...item.prs].sort((a, b) => prSummary(a).rank - prSummary(b).rank)[0]
   const leadSummary = lead ? prSummary(lead) : null
   const strings = t().panel
-  const remote = item.hostId !== 'local'
+  const remote = item.hostId !== 'local' && !item.webhookConfigured
   const quickReply = triage && !remote ? item.quickReply : null
   const chatLabel = strings.openChatOf(hostName ? strings.onHost(item.bot, hostName) : item.bot)
   const line =
@@ -802,7 +804,7 @@ function Row({
       title=${`${item.number} ${item.title}${hostName ? `\n${strings.onHost(item.bot, hostName)}` : ''}${ask ? `\n${ask}` : ''}`}
       onClick=${onToggle}
     >
-      <${Avatar} name=${item.bot} src=${avatar} size=${28} remote=${remote} />
+      <${Avatar} name=${item.bot} src=${avatar} size=${28} remote=${item.hostId !== 'local'} />
       <span class="text">
         <span class=${`title ${expanded ? '' : 'clamp1'}`}
           >${fresh ? html`<span class="fresh" title=${strings.newSince}><span class="visually-hidden">${strings.newPrefix}</span></span>` : null}<span
@@ -818,7 +820,9 @@ function Row({
               : expanded
                 ? null
                 : hostName
-                  ? html`<span class="meta"><${HostBadge} name=${hostName} remote=${remote} />${line}</span>`
+                  ? html`<span class="meta"
+                      ><${HostBadge} name=${hostName} remote=${item.hostId !== 'local'} />${line}</span
+                    >`
                   : line
         }
       </span>
@@ -900,8 +904,8 @@ function Row({
                               ? html`<button
                                   class="icon-button small send"
                                   onClick=${onQuick}
-                                  data-tip=${strings.replyTip(quickReply.label, item.bot)}
-                                  aria-label=${strings.replyLabel(quickReply.label, item.bot)}
+                                  data-tip=${item.webhookConfigured ? strings.webhookDelivery : strings.replyTip(quickReply.label, item.bot)}
+                                  aria-label=${item.webhookConfigured ? strings.send(quickReply.label) : strings.replyLabel(quickReply.label, item.bot)}
                                 >
                                   <${Icon} name="check" size=${14} />
                                 </button>`
@@ -1150,7 +1154,7 @@ export function App() {
     const key = replyKey(item)
     const delivery = displayDelivery(quick[key])
     if (
-      item.hostId !== 'local' ||
+      (item.hostId !== 'local' && !item.webhookConfigured) ||
       item.status !== 'needs_you' ||
       !item.quickReply ||
       item.answeredAt !== null ||
@@ -1462,7 +1466,7 @@ export function App() {
       else if (
         key === 'Enter' &&
         onRow &&
-        item.hostId === 'local' &&
+        (item.hostId === 'local' || item.webhookConfigured) &&
         !event.repeat &&
         picked === item.key &&
         open !== item.key &&

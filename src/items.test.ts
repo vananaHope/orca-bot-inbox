@@ -111,6 +111,14 @@ test('a CLI row keeps what the item shows and drops closed items', () => {
     wait: null
   }
   assert.deepEqual(toBotItem('Cofounder', raw), {
+    uid: null,
+    workers: [],
+    runningWorkerCount: 0,
+    lastActivityAt: raw.createdAt,
+    lastEventId: null,
+    waitNote: null,
+    closeNote: null,
+    decisions: [{ question: raw.question.decisions[0]!.question, replies: [] }],
     key: '90',
     hostId: 'local',
     hostName: 'local',

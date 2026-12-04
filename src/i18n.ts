@@ -54,6 +54,8 @@ const enDate = (at: number, options: Intl.DateTimeFormatOptions) => new Date(at)
 const enShortDate = (at: number) => enDate(at, { month: 'short', day: 'numeric' })
 
 const en = {
+  activityCounts: (n: number, a: number, partial: string) =>
+    `${n}${partial} ${n === 1 ? 'needs' : 'need'} you · ${a}${partial} active`,
   locale: 'en-US',
   botsLabel: 'Bots',
   status: {
@@ -177,6 +179,7 @@ const en = {
     itemOn: (host: string) => `On ${host}`,
     itemOnRemote: (host: string) => `On ${host}, read-only here`,
     readOnly: 'Read-only',
+    webhookDelivery: 'Send to this bot’s action webhook',
     deliveryOnly:
       'Sent as a chat message only. Official owner approval (push, PR, merge) goes through Open chat or the Orca item.',
     botTitle: (bot: string, needsYou: number, open: number) =>
@@ -286,6 +289,7 @@ const frToken = (token: string, at: number) =>
   /\p{L}/u.test(token) && !FRENCH_MONTH.test(token) ? frShortDate(at) : token
 
 const fr: Strings = {
+  activityCounts: (n, a, p) => `À traiter ${n}${p} · En cours ${a}${p}`,
   locale: 'fr-FR',
   botsLabel: 'Bots',
   status: {
@@ -408,6 +412,7 @@ const fr: Strings = {
     itemOn: (host) => `Sur ${host}`,
     itemOnRemote: (host) => `Sur ${host}, en lecture seule ici`,
     readOnly: 'Lecture seule',
+    webhookDelivery: 'Envoyer au webhook d’action de ce bot',
     deliveryOnly:
       'Simple message dans le chat. Pour une approbation officielle (push, PR, merge), ouvrez le chat ou la carte dans Orca.',
     botTitle: (bot, needsYou, open) => `${bot} : ${needsYou ? `${needsYou} à traiter, ` : ''}${open} ouvertes`,
@@ -506,6 +511,7 @@ const koDate = (at: number, options: Intl.DateTimeFormatOptions) => new Date(at)
 const koShortDate = (at: number) => koDate(at, { month: 'long', day: 'numeric' })
 const koDay = (at: number) => koDate(at, { month: 'long', day: 'numeric', weekday: 'short' })
 const ko: Strings = {
+  activityCounts: (n, a, p) => `답변 필요 ${n}${p} · 진행 중 ${a}${p}`,
   locale: 'ko-KR',
   botsLabel: '봇',
   status: {
@@ -614,6 +620,7 @@ const ko: Strings = {
     itemOn: (h) => `${h} 항목`,
     itemOnRemote: (h) => `${h} 항목 · 읽기 전용`,
     readOnly: '읽기 전용',
+    webhookDelivery: '이 봇의 액션 Webhook으로 전송',
     deliveryOnly: '봇에게 채팅 메시지로 전달합니다. 푸시, PR, 병합 등 소유자 승인은 채팅이나 Orca 항목에서 진행하세요.',
     botTitle: (b, n, o) => `${b} · 답변 필요 ${n}개 · 열린 항목 ${o}개`,
     botLabel: (b, n) => `${b} · 답변 필요 ${n}개`,

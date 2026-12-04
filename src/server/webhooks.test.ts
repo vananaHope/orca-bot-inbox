@@ -1,0 +1,157 @@
+import { test, assert } from 'orca/testing'
+import { item } from '../test-fixtures'
+import { actionPayload, buildWebhookSetupCommand, deliver, redactUrls, validateUrl, WebhookStore } from './webhooks'
+import { pendingTracker } from './pending'
+
+test('webhook endpoints accept HTTPS or explicit loopback HTTP only and errors mask nested causes', () => {
+  for (const url of ['https://site.example/private', 'http://localhost:42/x', 'http://127.0.0.1/x', 'http://[::1]/x'])
+    assert.ok(validateUrl(url))
+  for (const url of [
+    'http://example.org',
+    'http://127.1',
+    'https://user:password@site.org',
+    'https://@site.org',
+    'file:///tmp/no',
+    'javascript:x',
+    ' https://example.org',
+    'https://example.org/a b',
+    'http://localhost.example.org'
+  ])
+    assert.throws(() => validateUrl(url))
+  const hidden = 'https://example.org/private'
+  const failure = new AggregateError([new Error(hidden, { cause: new Error(hidden) }), new Error(hidden)], hidden, {
+    cause: new Error(hidden)
+  })
+  const message = redactUrls(failure)
+  assert.equal(message.match(/\[redacted-url\]/g)?.length, 5)
+  assert.ok(!message.includes('example.org'))
+})
+
+test('parallel webhook writes merge by host and bot and never include bearer paths in metadata', async () => {
+  let stored = ''
+  const store = new WebhookStore({
+    get: async (k) => {
+      assert.equal(k, 'actionWebhooks')
+      return stored || null
+    },
+    set: async (k, v) => {
+      assert.equal(k, 'actionWebhooks')
+      stored = v
+    },
+    delete: async () => {}
+  })
+  const targets = ['local', 'remote'].map((hostId) => ({ hostId, bot: 'CEO' }))
+  await Promise.all(targets.map(({ hostId, bot }) => store.save(hostId, bot, 'https://example.org/secret-' + hostId)))
+  assert.deepEqual(Object.keys(JSON.parse(stored)), ['local::CEO', 'remote::CEO'])
+  const data = await store.metadata(targets)
+  assert.equal(data[1]?.isRemote, true)
+  assert.ok(!JSON.stringify(data).includes('secret-'))
+  await store.save('local', 'CEO', '')
+  assert.equal(await store.lookup('remote', 'CEO'), 'https://example.org/secret-remote')
+  assert.equal(await store.lookup('local', 'CEO'), undefined)
+  const cmd = buildWebhookSetupCommand('CEO')
+  assert.equal(cmd.match(/pick=([^']+)/)?.[1]?.split(',').length, 12)
+  for (const part of [
+    'subject-from=body.action_id',
+    'body.expected_version',
+    'answer_decision',
+    'done',
+    'cancel',
+    'comment',
+    'reopen',
+    'Never output or store'
+  ])
+    assert.ok(cmd.includes(part))
+})
+
+test('action validation enforces state, required text, limits and nulls for unused fields', () => {
+  const row = item({ number: 1 })
+  const base = { bot: row.bot, number: row.number }
+  const closed = { ...row, status: 'done' as const }
+  assert.throws(() => actionPayload(row, { ...base, action: 'cancel' }))
+  assert.throws(() => actionPayload(row, { ...base, action: 'reopen' }))
+  assert.throws(() => actionPayload(closed, { ...base, action: 'done' }))
+  assert.throws(() =>
+    actionPayload(closed, { ...base, action: 'answer_decision', decisionQuestion: 'Q', replyText: 'A' })
+  )
+  assert.throws(() => actionPayload(row, { ...base, action: 'answer_decision', decisionQuestion: 'Q' }))
+  assert.throws(() => actionPayload(row, { ...base, action: 'comment', text: 'a'.repeat(4001) }))
+  assert.equal(actionPayload(closed, { ...base, action: 'comment', text: 'a'.repeat(4000) }).text?.length, 4000)
+  assert.equal(actionPayload(closed, { ...base, action: 'reopen' }).note, null)
+  assert.equal(actionPayload(row, { ...base, action: 'cancel', reason: 'why' }).reason, 'why')
+  assert.equal(
+    actionPayload(row, { ...base, action: 'answer_decision', decisionQuestion: 'Q', selectedOption: 'A' }).reply_text,
+    null
+  )
+})
+test('delivery retries transport failures and transient HTTP with identical payloads, ids and fresh 15s deadlines', async () => {
+  const payload = actionPayload(item({ number: 1 }), { bot: 'CEO', number: 1, action: 'done' })
+  for (const status of [0, 408, 429, 500, 503, 400, 401, 403, 404]) {
+    const delays: number[] = [],
+      timeouts: number[] = []
+    await assert.rejects(
+      deliver(
+        'https://example.org/private',
+        payload,
+        async (_url, init) => {
+          assert.equal(init?.body, JSON.stringify(payload))
+          assert.equal(new Headers(init?.headers).get('x-orca-bot-inbox-action'), payload.action_id)
+          assert.equal(init?.redirect, 'manual')
+          if (!status) throw new Error('https://example.org/private')
+          return new Response(null, { status })
+        },
+        async (ms) => {
+          delays.push(ms)
+        },
+        (ms) => {
+          timeouts.push(ms)
+          return new AbortController().signal
+        }
+      ),
+      status ? /Webhook HTTP/ : /\[redacted-url\]/
+    )
+    const retry = [0, 408, 429, 500, 503].includes(status)
+    assert.deepEqual(delays, retry ? [600, 1800] : [])
+    assert.deepEqual(timeouts, retry ? [15000, 15000, 15000] : [15000])
+  }
+})
+
+test('pending actions refresh on four absolute delays, time out at 120s and release timers on changes or disposal', () => {
+  const timers = new Map<number, () => void>()
+  let reads = 0,
+    posts = 0
+  const later = ((fn: () => void, ms: number) => {
+    timers.set(ms, fn)
+    return ms
+  }) as unknown as typeof setTimeout
+  const pending = pendingTracker(
+    () => reads++,
+    () => posts++,
+    later,
+    (id) => {
+      timers.delete(Number(id))
+    }
+  )
+  const row = item({ number: 1, version: 1, lastEventId: 'e1' })
+  pending.start(row, 'comment', 'act_1')
+  assert.deepEqual([...timers.keys()], [2000, 5000, 10000, 20000, 120000])
+  for (const fn of timers.values()) fn()
+  assert.equal(reads, 4)
+  assert.equal(posts, 1)
+  assert.equal(pending.list()[0]?.timedOut, true)
+  pending.observe([{ ...row, lastEventId: 'e2' }])
+  assert.equal(timers.size, 0)
+  assert.equal(pending.list().length, 0)
+  pending.start(row, 'comment', 'act_2')
+  pending.observe([{ ...row, version: 2 }])
+  assert.equal(timers.size, 0)
+  pending.start(row, 'cancel', 'act_3')
+  pending.observe([{ ...row, status: 'canceled' }])
+  assert.equal(timers.size, 0)
+  pending.start(row, 'comment', 'act_4')
+  pending.remove(row.hostId)
+  assert.equal(timers.size, 0)
+  pending.start(row, 'comment', 'act_5')
+  pending.remove()
+  assert.equal(timers.size, 0)
+})

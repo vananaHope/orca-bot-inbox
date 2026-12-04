@@ -91,7 +91,7 @@ function fixture() {
   return { state, runner }
 }
 type Setup = (api: OrcaWorkerApi) => void
-async function harness(f: ReturnType<typeof fixture>, setup?: Setup) {
+async function harness(f: ReturnType<typeof fixture>, setup?: Setup, options: Parameters<typeof activate>[1] = {}) {
   const host = mockHost({
     settings: { language: 'en' },
     storage: {
@@ -107,14 +107,15 @@ async function harness(f: ReturnType<typeof fixture>, setup?: Setup) {
   const worker = await mountWorker(
     {
       default: (api) => {
-        api = { ...api, storage: { ...api.storage } }
+        api = { ...api, settings: { ...api.settings }, storage: { ...api.storage } }
         setup?.(api)
         const idle = () => undefined
         poll = activate(api, {
           runner: f.runner,
           avatars: async () => ({ CEO: 'local-mascot' }),
           interval: idle as unknown as typeof setInterval,
-          later: idle as unknown as typeof setTimeout
+          later: idle as unknown as typeof setTimeout,
+          ...options
         }).refresh
       }
     },
@@ -623,11 +624,11 @@ test('a successful empty local read keeps a partial count while the selected rem
   })
   await worker.request('board.load')
   const status = () => host.callsOf('statusBar.update').at(-1) as { text: string; tooltip: string }
-  assert.equal(status().text, 'Bots 0+')
+  assert.equal(status().text, '0+ need you · 0+ active')
   assert.match(status().tooltip, /incomplete/)
   discovery.release()
   await settle()
-  assert.equal(status().text, 'Bots 0+')
+  assert.equal(status().text, '0+ need you · 0+ active')
   assert.match(status().tooltip, /incomplete/)
 })
 
@@ -818,7 +819,7 @@ test('an arrival is delivered even when selection changes while its status-bar u
   await poll()
   await settle()
   host.respond('statusBar.update', async ({ text }: { text: string }) => {
-    if (text === 'Bots 2') {
+    if (text === '2 need you · 0 active') {
       started.release()
       await release.promise
     }
@@ -1034,7 +1035,7 @@ test('local-only counts ignore discovery outages and report a failed local read 
   await worker.request('board.load')
   await settle()
   const status = () => host.callsOf('statusBar.update').at(-1) as { text: string; tooltip: string }
-  assert.equal(status().text, 'Bots 0')
+  assert.equal(status().text, '0 need you · 0 active')
   assert.match(status().tooltip, /nothing needs you$/)
   f.state.localOffline = true
   await poll()
@@ -1127,7 +1128,7 @@ test('storage-only publication evaluates Orca snooze expiry at the current time 
     const after = await worker.request('item.snooze', { number: 15, until: null })
     assert.equal(after.loadedAt, before.loadedAt)
     assert.equal(waitingOnYou(after, Date.now()).length, 1)
-    assert.equal((host.callsOf('statusBar.update').at(-1) as { text: string }).text, 'Bots 1')
+    assert.equal((host.callsOf('statusBar.update').at(-1) as { text: string }).text, '1 needs you · 0 active')
     const view = buildView(after, { bot: null, open: [], uncapped: [] })
     assert.deepEqual(
       view.groups.map((g) => g.status),
@@ -1260,3 +1261,139 @@ for (const failedBot of ['CEO', 'Other'])
     assert.equal((await worker.request('item.answer', { ...answer, expectedVersion: 1 })).sent, true)
     assert.equal(f.state.calls.filter((args) => args[2] === 'show').length, failedBot === 'CEO' ? 2 : 1)
   })
+
+test('same-name local and remote bots deliver answers to their own saved endpoints and publish safe receipts', async () => {
+  const f = fixture()
+  f.state.remoteNumbers = [15]
+  const calls: { url: string; body: Record<string, unknown> }[] = []
+  const { worker, poll } = await harness(f, undefined, {
+    request: async (url, init) => {
+      calls.push({ url: String(url), body: JSON.parse(String(init?.body)) })
+      return new Response(null, { status: 204 })
+    }
+  })
+  await poll()
+  await worker.request('hosts.select', { hostIds: ['local', remote] })
+  for (const [hostId, number] of [
+    ['local', 14],
+    [remote, 15]
+  ] as const) {
+    const url = 'https://example.org/secret-' + hostId
+    const board = await worker.request('webhook.save', { hostId, bot: 'CEO', url })
+    assert.ok(!JSON.stringify(board).includes('secret-'))
+    assert.equal(board.webhooks?.find((w) => w.hostId === hostId)?.preview, 'https://example.org/…')
+    assert.equal((await worker.request('item.answer', { ...answer, hostId, number })).sent, true)
+    assert.equal(calls.at(-1)?.url, url)
+    assert.equal(calls.at(-1)?.body.host_id, hostId)
+    await settle()
+    assert.ok(
+      (await worker.request('board.load')).pendingActions?.some((a) => a.hostId === hostId && a.itemNumber === number)
+    )
+  }
+  assert.ok(!f.state.calls.some((a) => a[0] === 'orchestration'))
+  const action = await worker.request('item.action', {
+    hostId: remote,
+    bot: 'CEO',
+    number: 15,
+    action: 'comment',
+    text: 'hello'
+  })
+  assert.equal(action.sent, true)
+  assert.equal(calls.at(-1)?.body.action, 'comment')
+  f.state.version++
+  assert.equal((await poll()).pendingActions?.length, 0)
+  await worker.request('webhook.save', { hostId: remote, bot: 'CEO', url: '' })
+  assert.equal((await worker.request('item.answer', { ...answer, hostId: remote, number: 15 })).sent, false)
+})
+
+test('closed history stays separate while counts, worker links and the interval update live', async () => {
+  const f = fixture(),
+    run = f.runner
+  const delays: number[] = []
+  let change!: (event: { key: string }) => void
+  let seconds = 45,
+    lang = 'en',
+    closed = false
+  f.runner = async (args, ...rest) => {
+    if (args[2] === 'list') {
+      assert.ok(args.includes('--all'))
+      return envelope({
+        items: [
+          {
+            number: 14,
+            title: 'Asking',
+            status: 'needs_you',
+            question: { decisions: ['First', 'Second'].map((question) => ({ question, replies: [] })) }
+          },
+          {
+            number: 15,
+            title: 'Working',
+            status: 'in_progress',
+            links: [{ kind: 'dispatch', ref: 'worker-id', title: 'Review', state: 'working' }]
+          },
+          ...(closed
+            ? [
+                {
+                  number: 16,
+                  title: 'Finished',
+                  status: 'done',
+                  closeNote: 'shipped',
+                  lastActivityAt: 42,
+                  lastEventId: 'e42'
+                }
+              ]
+            : [])
+        ]
+      })
+    }
+    return run(args, ...rest)
+  }
+  const { poll, host } = await harness(
+    f,
+    (api) => {
+      Object.assign(api.settings, {
+        get: async (k: string) => (k === 'language' ? lang : seconds),
+        onDidChange: (fn: typeof change) => {
+          change = fn
+          return { dispose() {} }
+        }
+      })
+    },
+    {
+      interval: ((fn: () => void, ms: number) => {
+        delays.push(ms)
+        return 1
+      }) as unknown as typeof setInterval
+    }
+  )
+  await poll()
+  closed = true
+  const board = await poll()
+  assert.deepEqual(board.counts, { needsYou: 1, inProgress: 1, waiting: 0, planned: 0, open: 2, done: 1, canceled: 0 })
+  const seen = seedSeen(board, {})
+  assert.ok(seen['14'])
+  assert.equal(seen['16'], undefined)
+  assert.equal(board.closedItems?.[0]?.closeNote, 'shipped')
+  assert.equal(board.closedItems?.[0]?.lastActivityAt, 42)
+  assert.equal(board.items.length, 2)
+  assert.equal(board.items[0]?.decisions?.length, 2)
+  assert.deepEqual(board.items[1]?.workers, [{ id: 'worker-id', title: 'Review', state: 'working' }])
+  assert.equal(board.items[1]?.runningWorkerCount, 1)
+  assert.equal(host.callsOf('notifications.show').length, 0)
+  const status = () => (host.callsOf('statusBar.update').at(-1) as { text: string }).text
+  assert.equal(status(), '1 needs you · 1 active')
+  assert.equal(board.pollIntervalSec, 45)
+  lang = 'ko'
+  seconds = 3
+  change({ key: 'pollIntervalSec' })
+  await settle()
+  assert.equal((await poll()).pollIntervalSec, 5)
+  assert.equal(status(), '답변 필요 1 · 진행 중 1')
+  lang = 'fr'
+  seconds = 350
+  change({ key: 'language' })
+  await settle()
+  assert.equal((await poll()).pollIntervalSec, 300)
+  assert.equal(status(), 'À traiter 1 · En cours 1')
+  assert.deepEqual(delays, [45000, 5000, 300000])
+})

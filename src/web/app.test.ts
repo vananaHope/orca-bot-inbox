@@ -1107,3 +1107,23 @@ test('a status change cancels a pending reply and forgets the previous draft', a
     assert.equal(sent('item.answer').length, 0)
   })
 })
+
+test('a configured remote bot accepts a panel answer and retains its remote host identity', async () => {
+  setLanguage('en')
+  const row = theirs({ webhookConfigured: true })
+  await withPanel(
+    boardOf([row]),
+    { 'item.show': () => detailOf(row), 'item.answer': () => ({ sent: true }) },
+    async ({ root, click, sent }) => {
+      click('button.item')
+      await until(() => !!root.querySelector('.detail .reply'))
+      assert.equal(root.querySelector('.read-only, .remote-note'), null)
+      assert.equal(root.querySelector('.detail .delivery-only')!.textContent, t().panel.webhookDelivery)
+      click('.detail .reply')
+      await until(() => !root.querySelector<HTMLButtonElement>('.send-answer')!.disabled)
+      click('.send-answer')
+      await until(() => sent('item.answer').length === 1)
+      assert.equal(sent('item.answer')[0]?.hostId, REMOTE)
+    }
+  )
+})

@@ -1,5 +1,5 @@
 // Pure logic shared by the worker (reading the CLI's JSON) and the panel (grouping and sorting).
-import type { BotItem, Deadline, ItemStatus, LinkedPr } from './protocol'
+import type { BotItem, Deadline, ItemStatus, InboxItem, LinkedPr } from './protocol'
 import { t, type RelativeDay } from './i18n.ts'
 
 /** The open statuses, in the order the panel shows their groups. */
@@ -168,15 +168,33 @@ export function dateMention(now: number, ...texts: (string | null)[]): string | 
 type RawDecision = { question?: unknown; replies?: { label?: unknown; recommended?: unknown }[] }
 
 /** One question with a recommended reply: the row can offer it; several questions need the detail. */
-function quickReplyOf(raw: RawItem['question']): BotItem['quickReply'] {
-  const decisions = Array.isArray(raw?.decisions) ? (raw!.decisions as RawDecision[]) : []
+function quickReplyOf(decisions: NonNullable<BotItem['decisions']>): BotItem['quickReply'] {
   if (decisions.length !== 1) return null
-  const question = text(decisions[0]!.question)
-  const recommended = (decisions[0]!.replies ?? []).find((reply) => reply?.recommended === true)
-  const label = text(recommended?.label)
-  return question && label ? { question, label } : null
+  const { question, replies } = decisions[0]!
+  const reply = replies.find((r) => r.recommended)
+  return reply ? { question, label: reply.label } : null
+}
+
+function decisionsOf(raw: RawItem['question']): NonNullable<BotItem['decisions']> {
+  const decisions: RawDecision[] = Array.isArray(raw?.decisions) ? raw.decisions : []
+  return decisions.flatMap((d) => {
+    const question = text(d?.question)
+    if (!question) return []
+    const replies = Array.isArray(d.replies)
+      ? d.replies.flatMap((r) => {
+          const label = text(r?.label)
+          return label ? [{ label, recommended: r.recommended === true }] : []
+        })
+      : []
+    return [{ question, replies }]
+  })
 }
 type RawItem = {
+  uid?: unknown
+  lastEventId?: unknown
+  closeNote?: unknown
+  lastActivityAt?: unknown
+  workers?: unknown
   version?: unknown
   number?: unknown
   status?: unknown
@@ -229,12 +247,9 @@ export function linkedPrs(links: unknown): LinkedPr[] {
 const text = (value: unknown): string | null => (typeof value === 'string' && value.trim() ? value.trim() : null)
 
 /** What the bot asks: its decisions' own questions, else the gist, else the first line of the text. */
-function questionOf(raw: RawItem['question']): string | null {
+function questionOf(raw: RawItem['question'], decisions: NonNullable<BotItem['decisions']>): string | null {
   if (!raw) return null
-  const decisions = Array.isArray(raw.decisions)
-    ? (raw.decisions as RawDecision[]).map((decision) => text(decision.question)).filter((q) => q !== null)
-    : []
-  if (decisions.length) return decisions.join(' · ')
+  if (decisions.length) return decisions.map((d) => d.question).join(' · ')
   return text(raw.gist) ?? text(raw.text)?.split('\n')[0] ?? null
 }
 
@@ -246,25 +261,60 @@ export function toBotItem(
   hostId = 'local',
   hostName = 'local'
 ): BotItem | null {
+  const row = parseInboxItem(bot, raw, now, hostId, hostName)
+  return row?.status === 'done' || row?.status === 'canceled' ? null : (row as BotItem | null)
+}
+
+export function parseInboxItem(
+  bot: string,
+  raw: RawItem,
+  now: number,
+  hostId: string,
+  hostName: string
+): InboxItem | null {
   const status = raw.status
   const title = text(raw.title)
-  if (typeof status !== 'string' || !OPEN.has(status) || typeof raw.number !== 'number' || !title) return null
-  const question = questionOf(raw.question)
+  if (
+    typeof status !== 'string' ||
+    (!OPEN.has(status) && status !== 'done' && status !== 'canceled') ||
+    typeof raw.number !== 'number' ||
+    !title
+  )
+    return null
+  const decisions = decisionsOf(raw.question)
+  const question = questionOf(raw.question, decisions)
   const waitsOn = status === 'waiting' ? text(raw.wait?.text) : null
   const createdAt = typeof raw.createdAt === 'number' ? raw.createdAt : now
+  const links = Array.isArray(raw.links) ? raw.links : []
+  const workers = (
+    Array.isArray(raw.workers)
+      ? raw.workers
+      : links.filter((link) => link?.kind === 'dispatch' || link?.kind === 'worker')
+  ).flatMap((worker) => {
+    const id = text(worker?.id) ?? text(worker?.ref)
+    return id ? [{ id, title: text(worker.title), state: text(worker.state) }] : []
+  })
   return {
+    uid: text(raw.uid),
+    workers,
+    runningWorkerCount: workers.filter((w) => ['working', 'running'].includes(w.state ?? '')).length,
+    lastActivityAt: typeof raw.lastActivityAt === 'number' ? raw.lastActivityAt : createdAt,
+    lastEventId: text(raw.lastEventId),
+    waitNote: text(raw.wait?.text),
+    closeNote: text(raw.closeNote),
+    decisions,
     bot,
     number: raw.number,
     ...(typeof raw.version === 'number' || typeof raw.version === 'string' ? { version: raw.version } : {}),
     hostId,
     hostName,
     key: itemKey(hostId, raw.number),
-    status: status as ItemStatus,
+    status: status as InboxItem['status'],
     title,
     question,
     questionId: typeof raw.question?.eventId === 'string' ? raw.question.eventId : null,
     answeredAt: null,
-    quickReply: status === 'needs_you' ? quickReplyOf(raw.question) : null,
+    quickReply: status === 'needs_you' ? quickReplyOf(decisions) : null,
     waitsOn,
     createdAt,
     chatId: typeof raw.chat?.id === 'string' ? raw.chat.id : null,
