@@ -66,6 +66,8 @@ const en = {
     url: 'Invalid webhook URL',
     identity: 'Invalid bot identity',
     read: 'Cannot read webhook settings',
+    legacyRead:
+      'Cannot read the earlier webhook settings: a bot registered only there gets chat messages until they can be read.',
     save: 'Cannot save webhook settings',
     state: 'Action unavailable for this status',
     version: 'Item version changed',
@@ -321,6 +323,8 @@ const fr: Strings = {
     url: 'URL de webhook invalide',
     identity: 'Identité du bot invalide',
     read: 'Lecture du webhook impossible',
+    legacyRead:
+      'Lecture des anciens réglages webhook impossible : un bot enregistré seulement là reçoit des messages de chat en attendant.',
     save: 'Enregistrement du webhook impossible',
     state: 'Action indisponible dans cet état',
     version: 'La version a changé',
@@ -564,6 +568,8 @@ const ko: Strings = {
     url: 'Webhook URL이 올바르지 않습니다',
     identity: '봇 식별자가 올바르지 않습니다',
     read: 'Webhook 설정을 읽을 수 없습니다',
+    legacyRead:
+      '이전 Webhook 설정을 읽을 수 없습니다. 그곳에만 등록된 봇은 읽을 수 있을 때까지 채팅 메시지로 전달됩니다.',
     save: 'Webhook 설정을 저장할 수 없습니다',
     state: '현재 상태에서는 실행할 수 없습니다',
     version: '항목 버전이 변경되었습니다',

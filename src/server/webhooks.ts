@@ -46,6 +46,10 @@ const INDEX = 'actionWebhookIndex'
 export class WebhookStore {
   private queue = serialQueue()
   private failures = new Set<string>()
+  /** The pre-index single key could not be read: bots only it registers look unconfigured meanwhile. */
+  get legacyUnreadable() {
+    return this.failures.has('legacy')
+  }
   private failed(key: string) {
     if (!this.failures.has(key)) this.log(t().webhook.read)
     this.failures.add(key)

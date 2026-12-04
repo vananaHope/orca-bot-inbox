@@ -153,6 +153,8 @@ export type Board = {
   counts?: Record<'needsYou' | 'inProgress' | 'waiting' | 'planned' | 'done' | 'canceled' | 'open', number>
   pendingActions?: PendingAction[]
   webhookIndexError?: boolean
+  /** The pre-index webhook key could not be read: a bot registered only there falls back to chat meanwhile. */
+  webhookLegacyError?: boolean
   webhooks?: WebhookInfo[]
   pollIntervalSec?: number
   hosts: HostInfo[]

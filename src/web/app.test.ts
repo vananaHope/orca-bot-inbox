@@ -31,6 +31,7 @@ test('refresh invalidates folded details and replaces an expanded free question 
   const board: Board = {
     truncated: true,
     webhookIndexError: true,
+    webhookLegacyError: true,
     items: [item({ hostId: 'rho', number: 14, questionId: 'q' })],
     hosts: [{ id: 'rho', name: 'Rho', reachable: true, readBots: ['Cofounder'] }],
     selectedHosts: ['rho'],
@@ -73,6 +74,7 @@ test('refresh invalidates folded details and replaces an expanded free question 
     await until(() => !!root.querySelector('button.item'))
     assert.ok(root.textContent?.includes(t().truncatedBoard))
     assert.ok(root.textContent?.includes(t().webhook.read))
+    assert.ok(root.textContent?.includes(t().webhook.legacyRead))
     click('button.item')
     await until(() => !!root.textContent?.includes('Original comment'))
     assert.equal(root.querySelectorAll('.fresh').length, 0)

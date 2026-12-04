@@ -2484,3 +2484,17 @@ test('a failed migration for another bot permits the local chat handoff', async 
   assert.equal((await worker.request('item.answer', answer)).sent, true)
   assert.ok(f.state.calls.some((args) => args[0] === 'orchestration'))
 })
+test('an unreadable legacy webhook key shows on the board while chat answers stay possible', async () => {
+  let locked = true
+  const f = fixture()
+  const { worker, poll } = await harness(f, (api) => {
+    api.secrets.get = async (key) => {
+      if (locked && key === 'actionWebhooks') throw Error('private error')
+      return null
+    }
+  })
+  assert.equal((await poll()).webhookLegacyError, true)
+  assert.equal((await worker.request('item.answer', answer)).sent, true)
+  locked = false
+  assert.ok(!(await poll()).webhookLegacyError)
+})

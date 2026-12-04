@@ -1589,6 +1589,7 @@ export function App() {
     />
     ${hostError ? html`<div class="notice danger" role="alert"><strong>${strings.hostsFailed}</strong>${hostError}</div>` : null}
     ${board.webhookIndexError ? html`<div class="notice" role="status">${t().webhook.read}</div>` : null}
+    ${board.webhookLegacyError ? html`<div class="notice" role="status">${t().webhook.legacyRead}</div>` : null}
     ${board.truncated ? html`<div class="notice" role="status">${t().truncatedBoard}</div>` : null}
     <${BotStrip} bots=${view.bots} current=${view.bot} onPick=${setBot} />
     ${
