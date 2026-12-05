@@ -5,6 +5,7 @@ import type { OrcaWorkerApi } from 'orca/worker'
 import activate, { loadHost, waitingOnYou } from './worker'
 import { CommandError } from './server/exec'
 import { hostPoller, serialQueue } from './server/polling'
+import { closedQuery } from './server/closed'
 import { item } from './test-fixtures'
 import { isUnread, buildView, seedSeen, readSeen } from './web/view'
 import type { Board } from './protocol'
@@ -1374,6 +1375,7 @@ test('closed history stays separate while counts, worker links and the interval 
                   status: 'done',
                   closeNote: 'shipped',
                   lastActivityAt: 42,
+                  closedAt: 40,
                   lastEventId: 'e42'
                 }
               ]
@@ -1414,6 +1416,7 @@ test('closed history stays separate while counts, worker links and the interval 
   const page = await worker.request('items.closed', {})
   assert.equal(page.items[0]?.closeNote, 'shipped')
   assert.equal(page.items[0]?.lastActivityAt, 42)
+  assert.equal(page.items[0]?.closedAt, 40)
   assert.equal(board.items.length, 2)
   assert.equal(board.items[0]?.decisions?.length, 2)
   assert.deepEqual(board.items[1]?.workers, [{ id: 'worker-id', title: 'Review', state: 'working' }])
@@ -2483,4 +2486,57 @@ test('a failed migration for another bot permits the local chat handoff', async 
   await poll()
   assert.equal((await worker.request('item.answer', answer)).sent, true)
   assert.ok(f.state.calls.some((args) => args[0] === 'orchestration'))
+})
+test('an unreadable legacy webhook key shows on the board while chat answers stay possible', async () => {
+  let locked = true
+  const f = fixture()
+  const { worker, poll } = await harness(f, (api) => {
+    api.secrets.get = async (key) => {
+      if (locked && key === 'actionWebhooks') throw Error('private error')
+      return null
+    }
+  })
+  assert.equal((await poll()).webhookLegacyError, true)
+  assert.equal((await worker.request('item.answer', answer)).sent, true)
+  locked = false
+  assert.ok(!(await poll()).webhookLegacyError)
+})
+test('a board over its post budget drops row previews, those that need you last, before any row', () => {
+  const preview = (n: number) => ({
+    version: 1,
+    questionEventId: 'q' + n,
+    description: 'd'.repeat(10_000),
+    decisions: [],
+    moreDecisions: 0,
+    explanation: null
+  })
+  const rows = Array.from({ length: 30 }, (_, n) =>
+    item({ number: n + 1, status: n < 5 ? 'needs_you' : 'planned', version: 1, preview: preview(n) })
+  )
+  const board: Board = {
+    items: rows,
+    hosts: [{ id: 'local', name: 'local', reachable: true }],
+    selectedHosts: ['local'],
+    failures: [],
+    loadedAt: 1,
+    avatars: {},
+    snoozedHere: []
+  }
+  const lean = bridgeBoard(board)
+  assert.ok(!lean.truncated)
+  assert.equal(lean.items.length, 30)
+  assert.equal(lean.items.filter((row) => row.preview).length, 5)
+  assert.ok(lean.items.filter((row) => row.preview).every((row) => row.status === 'needs_you'))
+  assert.ok(measureBridgePayload(lean).bytes <= 240 * 1024)
+  const heavy = bridgeBoard({ ...board, items: rows.map((row) => ({ ...row, status: 'needs_you' as const })) })
+  assert.ok(!heavy.truncated)
+  assert.equal(heavy.items.length, 30)
+  assert.equal(heavy.items.filter((row) => row.preview).length, 0)
+})
+
+test('a closed search past the byte budget is refused by the worker too, counted in UTF-8 bytes', () => {
+  assert.equal(closedQuery({ query: 'a'.repeat(512) }).query?.length, 512)
+  // 171 Hangul syllables are 513 bytes: fewer characters than the budget, more bytes
+  assert.throws(() => closedQuery({ query: '가'.repeat(171) }))
+  assert.equal(closedQuery({ query: '가'.repeat(170) }).query?.length, 170)
 })

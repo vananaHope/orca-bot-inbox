@@ -5,7 +5,7 @@ import { App, requestPanelAction } from './app'
 import { item } from '../test-fixtures'
 import { localeLanguage, detectLanguage, setLanguage, t } from '../i18n'
 import { STYLES } from './style'
-import type { Board, BotItem, ItemDetail } from '../protocol'
+import type { Board, BotItem, ClosedItemSummary, ClosedPage, ItemDetail } from '../protocol'
 
 async function until(check: () => boolean) {
   const end = Date.now() + 3000
@@ -31,6 +31,7 @@ test('refresh invalidates folded details and replaces an expanded free question 
   const board: Board = {
     truncated: true,
     webhookIndexError: true,
+    webhookLegacyError: true,
     items: [item({ hostId: 'rho', number: 14, questionId: 'q' })],
     hosts: [{ id: 'rho', name: 'Rho', reachable: true, readBots: ['Cofounder'] }],
     selectedHosts: ['rho'],
@@ -73,6 +74,7 @@ test('refresh invalidates folded details and replaces an expanded free question 
     await until(() => !!root.querySelector('button.item'))
     assert.ok(root.textContent?.includes(t().truncatedBoard))
     assert.ok(root.textContent?.includes(t().webhook.read))
+    assert.ok(root.textContent?.includes(t().webhook.legacyRead))
     click('button.item')
     await until(() => !!root.textContent?.includes('Original comment'))
     assert.equal(root.querySelectorAll('.fresh').length, 0)
@@ -226,6 +228,8 @@ type Panel = {
   click: (selector: string) => void
   press: (target: Element, key: string) => KeyboardEvent
   post: (board: Board) => void
+  /** Sends the panel another event the worker raises, such as item.focus. */
+  emit: (event: string, payload: unknown) => void
   /** Once every pending reply is drawn and its effects ran: what did not happen by then will not. */
   settle: () => Promise<void>
 }
@@ -234,7 +238,8 @@ type Panel = {
 async function withPanel(
   board: Board,
   replies: Record<string, (input: never) => unknown>,
-  check: (panel: Panel) => Promise<void>
+  check: (panel: Panel) => Promise<void>,
+  settings?: Record<string, unknown>
 ): Promise<void> {
   const dom = new JSDOM('<head></head><main></main>')
   const style = dom.window.document.createElement('style')
@@ -246,12 +251,17 @@ async function withPanel(
   const probe = dom.window.document.createElement('div')
   const requests: { name: string; input: Record<string, unknown> }[] = []
   let post: (board: Board) => void = () => undefined
+  const listeners: Record<string, (payload: never) => void> = {}
   const all: Record<string, (input: never) => unknown> = { 'board.load': () => ({ ...board }), ...replies }
   const api = {
     host: { call: async () => ({ value: null }) },
+    ...(settings && {
+      settings: { get: async (key: string) => settings[key], onDidChange: () => ({ dispose() {} }) }
+    }),
     plugin: {
       on: (event: string, listener: (board: Board) => void) => {
         if (event === 'board.changed') post = listener
+        listeners[event] = listener as (payload: never) => void
         return { dispose() {} }
       },
       request: async (name: string, input: Record<string, unknown> = {}) => {
@@ -281,6 +291,7 @@ async function withPanel(
         return event
       },
       post: (next) => post(next),
+      emit: (event, payload) => listeners[event]?.(payload as never),
       settle: () => settled(probe)
     })
   } finally {
@@ -876,7 +887,7 @@ test('a failed send unlocks the draft and a successful retry marks the row until
           finish = resolve
         })
     },
-    async ({ root, click, sent, window, post, settle }) => {
+    async ({ root, click, sent, window, post, settle, press }) => {
       click('button.item')
       await until(() => !!root.querySelector('input.own'))
       const input = root.querySelector<HTMLInputElement>('input.own')!
@@ -894,11 +905,19 @@ test('a failed send unlocks the draft and a successful retry marks the row until
       click('button.item')
       await until(() => !root.querySelector('.detail'))
       finish({ sent: false, error: 'timeout', outcome: 'unknown' })
-      await until(() => !!root.querySelector('.quickbar .send'))
+      await until(() => !!root.querySelector('.row-note.error'))
+      // an answer that may have arrived is not offered again in one gesture from the row
+      assert.equal(root.querySelector('.quickbar .send'), null)
+      press(window.document.body, 'j')
+      await until(() => !!root.querySelector('li.selected'))
+      press(rowOf(root, '1'), 'Enter')
+      await settle()
+      assert.equal(root.querySelector('.undo'), null)
       click('button.item')
       await until(() => root.querySelector('.detail [role="alert"]')?.textContent === t().webhook.uncertain)
       assert.equal(root.querySelector<HTMLInputElement>('input.own')!.value, 'Later')
       assert.equal(sent('item.answer').length, 1)
+      assert.equal(root.querySelector('.send-answer')?.textContent?.trim(), t().panel.act.resend)
       click('.send-answer')
       await until(() => sent('item.answer').length === 2)
       finish({ sent: true })
@@ -1011,7 +1030,7 @@ test('an error can be retried from the row with Enter, survives a version bump, 
     boardOf([of]),
     {
       'item.show': () => detailOf(of, { version: 1 }),
-      'item.answer': () => ({ sent: false, error: 'try again', outcome: 'unknown' })
+      'item.answer': () => ({ sent: false, error: 'try again' })
     },
     async ({ root, click, window, press, post, sent, settle }) => {
       click('button.item')
@@ -1032,7 +1051,7 @@ test('an error can be retried from the row with Enter, survives a version bump, 
       await new Promise((resolve) => setTimeout(resolve, 4050))
       assert.equal(sent('item.answer').length, 2)
       assert.equal(sent('item.answer')[1]!.expectedVersion, 1)
-      assert.equal(root.querySelector('.announce')?.textContent, t().webhook.uncertain)
+      assert.equal(root.querySelector('.announce')?.textContent, 'try again')
       click('.quickbar .send')
       await until(() => !!root.querySelector('.undo'))
       post(boardOf([{ ...of, questionId: 'next' }]))
@@ -1160,4 +1179,1031 @@ test('both action requests allow 60 seconds for preflight and delivery', async (
   } finally {
     Reflect.deleteProperty(globalThis, 'orca')
   }
+})
+
+const previewOf = (of: BotItem, fields: Partial<NonNullable<BotItem['preview']>> = {}) => ({
+  version: of.version!,
+  questionEventId: of.questionId ?? '',
+  description: 'Preview body',
+  decisions: [
+    {
+      question: 'Go ahead?',
+      replies: [
+        { label: 'Yes', recommended: true },
+        { label: 'No', recommended: false }
+      ]
+    }
+  ],
+  moreDecisions: 0,
+  explanation: null,
+  ...fields
+})
+
+test('a row preview draws the detail before item.show, which always follows, and sending waits for it', async () => {
+  const of = mine({ version: 3 })
+  of.preview = previewOf(of)
+  let finish!: (detail: ItemDetail) => void
+  await withPanel(
+    boardOf([of]),
+    {
+      'item.show': () => new Promise((resolve) => (finish = resolve)),
+      'item.answer': () => ({ sent: true })
+    },
+    async ({ root, click, sent, settle }) => {
+      click('button.item')
+      await settle()
+      // shown from the row: no item.show answered yet
+      assert.ok(root.textContent!.includes('Preview body'))
+      assert.equal(root.querySelectorAll('.replies.cards .reply').length, 2)
+      assert.ok(root.querySelector('.replies.cards li.recommended .tag'))
+      assert.equal(sent('item.show').length, 1)
+      assert.ok(root.textContent!.includes(t().panel.loadingHistory))
+      click('.reply')
+      await settle()
+      const button = root.querySelector<HTMLButtonElement>('.send-answer')!
+      assert.equal(button.disabled, true)
+      assert.equal(button.textContent!.trim(), t().panel.checkingDetail)
+      button.click()
+      await settle()
+      assert.equal(sent('item.answer').length, 0)
+      finish(detailOf(of, { version: 3, description: 'Authoritative body', history: [] }))
+      await until(() => root.textContent!.includes('Authoritative body'))
+      assert.ok(root.textContent!.includes(t().panel.historyNone))
+      // the reply picked on the preview survives item.show
+      assert.equal(root.querySelector('.reply.chosen')?.textContent?.includes('Yes'), true)
+      await until(() => !root.querySelector<HTMLButtonElement>('.send-answer')!.disabled)
+      click('.send-answer')
+      await until(() => sent('item.answer').length === 1)
+      assert.equal(sent('item.answer')[0]!.expectedVersion, 3)
+      assert.equal(sent('item.answer')[0]!.expectedQuestionEventId, 'q1')
+    }
+  )
+})
+
+test('a preview for another version or question is not shown: the detail waits for item.show', async () => {
+  for (const stale of [{ version: 2 }, { questionEventId: 'q0' }]) {
+    const of = mine({ version: 3 })
+    of.preview = previewOf(of, stale)
+    let finish!: (detail: ItemDetail) => void
+    await withPanel(
+      boardOf([of]),
+      { 'item.show': () => new Promise((resolve) => (finish = resolve)) },
+      async ({ root, click, settle }) => {
+        click('button.item')
+        await settle()
+        assert.ok(!root.textContent!.includes('Preview body'))
+        assert.ok(root.querySelector('.detail .skeleton'))
+        assert.ok(root.textContent!.includes(t().panel.loadingItem))
+        finish(detailOf(of, { version: 3, description: 'Read body' }))
+        await until(() => root.textContent!.includes('Read body'))
+      }
+    )
+  }
+})
+
+test('a failed item.show keeps the preview, says the history could not be read, and retries on request', async () => {
+  const of = mine({ version: 3 })
+  of.preview = previewOf(of, { description: 'Short', explanation: null })
+  let calls = 0
+  await withPanel(
+    boardOf([of]),
+    {
+      'item.show': async () => {
+        if (++calls === 1) throw new Error('show offline')
+        return detailOf(of, {
+          version: 3,
+          description: 'Short',
+          explanation: 'A comment that explains',
+          history: [
+            { at: 3, who: 'bot', text: 'Moved to Waiting', kind: 'status' },
+            { at: 2, who: 'bot', text: 'Moved to In progress', kind: 'status' },
+            { at: 1, who: 'bot', text: 'Item created', kind: 'made' }
+          ]
+        })
+      }
+    },
+    async ({ root, click, window }) => {
+      click('button.item')
+      await until(() => root.textContent!.includes(t().panel.historyFailed('show offline')))
+      assert.ok(root.textContent!.includes('Short'))
+      // the description, short and unexplained, shows open: item.show adding an explanation keeps it so
+      assert.equal(root.querySelector('.fold-head')?.getAttribute('aria-expanded'), 'true')
+      const input = root.querySelector<HTMLInputElement>('input.own')!
+      input.value = 'draft'
+      input.dispatchEvent(new window.Event('input', { bubbles: true }))
+      click('.history-state .link')
+      await until(() => root.textContent!.includes('A comment that explains'))
+      assert.equal(calls, 2)
+      assert.equal(root.querySelector('.fold-head')?.getAttribute('aria-expanded'), 'true')
+      assert.equal(root.querySelector<HTMLInputElement>('input.own')!.value, 'draft')
+      const history = [...root.querySelectorAll('.fold-head')].find((head) => head.textContent!.includes('History'))!
+      ;(history as HTMLButtonElement).click()
+      await until(() => !!root.querySelector('.run-head'))
+      assert.ok(root.querySelector('.run-head')!.textContent!.includes(t().panel.runStatus(2, 'Moved to Waiting')))
+      click('.run-head')
+      await until(() => !!root.querySelector('.events.nested'))
+      assert.equal(root.querySelectorAll('.events.nested li').length, 2)
+    }
+  )
+})
+
+test('actions go through item.action, the row says what is under way, and an unknown outcome is never resent on its own', async () => {
+  const of = mine({ version: 3, webhookConfigured: true })
+  const outcomes: { sent: boolean; outcome?: 'unknown'; error?: string }[] = [
+    { sent: false, outcome: 'unknown', error: 'x' },
+    { sent: true }
+  ]
+  await withPanel(
+    boardOf([of]),
+    {
+      'item.show': () => detailOf(of, { version: 3 }),
+      'item.action': () => outcomes.shift()
+    },
+    async ({ root, click, sent, window, post, settle }) => {
+      click('button.item')
+      await until(() => !!root.querySelector('.action-bar'))
+      click('.act[data-action="done"]')
+      await settle()
+      click('.act[data-submit="done"]')
+      await until(() => sent('item.action').length === 1)
+      assert.deepEqual(sent('item.action')[0], {
+        hostId: 'local',
+        bot: 'CEO',
+        number: 1,
+        action: 'done',
+        expectedVersion: 3
+      })
+      await until(() => root.textContent!.includes(t().panel.act.unknown))
+      assert.ok(root.querySelector('button.item .pending-chip')?.textContent?.includes(t().panel.act.unknown))
+      await settle()
+      assert.equal(sent('item.action').length, 1)
+      click('.act[data-action="cancel"]')
+      await settle()
+      const reason = root.querySelector<HTMLInputElement>('.action-form input')!
+      assert.equal(root.querySelector<HTMLButtonElement>('.act[data-submit="cancel"]')!.disabled, true)
+      reason.value = 'not needed'
+      reason.dispatchEvent(new window.Event('input', { bubbles: true }))
+      await settle()
+      assert.equal(root.querySelector('.act[data-submit="cancel"]')!.textContent!.trim(), t().panel.act.resend)
+      click('.act[data-submit="cancel"]')
+      await until(() => sent('item.action').length === 2)
+      assert.equal(sent('item.action')[1]!.reason, 'not needed')
+      post(
+        boardOf([of], {
+          pendingActions: [
+            {
+              hostId: 'local',
+              bot: 'CEO',
+              itemNumber: 1,
+              actionId: 'act_1',
+              action: 'cancel',
+              summary: '',
+              sentAt: 1,
+              baseVersion: 3,
+              baseLastEventId: null,
+              timedOut: false
+            }
+          ]
+        })
+      )
+      await until(() => !!root.querySelector('button.item .pending-chip'))
+      assert.equal(root.querySelector('button.item .pending-chip')!.textContent, t().panel.act.confirming)
+    }
+  )
+})
+
+test('without the bot’s action webhook the action bar is disabled and says why', async () => {
+  const of = mine({ version: 3 })
+  await withPanel(boardOf([of]), { 'item.show': () => detailOf(of, { version: 3 }) }, async ({ root, click }) => {
+    click('button.item')
+    await until(() => !!root.querySelector('.action-bar'))
+    assert.ok([...root.querySelectorAll<HTMLButtonElement>('.action-bar .act')].every((button) => button.disabled))
+    assert.ok(root.textContent!.includes(t().panel.act.needsWebhook))
+  })
+})
+
+test('KPI tiles filter by status and load closed items only when the closed tile is pressed', async () => {
+  const rows = [mine({ number: 1 }), mine({ number: 2, status: 'waiting', questionId: null, quickReply: null })]
+  const now = Date.now()
+  await withPanel(
+    boardOf(rows, {
+      counts: { needsYou: 1, inProgress: 0, waiting: 1, planned: 0, done: 0, canceled: 0, open: 2 }
+    }),
+    {
+      'items.closed': () => ({
+        items: [
+          {
+            hostId: 'local',
+            hostName: 'SRP',
+            bot: 'CEO',
+            number: 9,
+            title: 'Closed today',
+            status: 'done',
+            lastActivityAt: now,
+            closedAt: now
+          },
+          {
+            hostId: 'local',
+            hostName: 'SRP',
+            bot: 'CEO',
+            number: 8,
+            title: 'Closed before',
+            status: 'canceled',
+            lastActivityAt: now - 3 * 86_400_000,
+            closedAt: now - 3 * 86_400_000
+          }
+        ],
+        total: 2,
+        hasMore: false,
+        truncated: false
+      })
+    },
+    async ({ root, click, sent }) => {
+      assert.deepEqual(
+        [...root.querySelectorAll('.kpi .kpi-count')].map((count) => count.textContent),
+        ['1', '0', '1', '0', '—']
+      )
+      assert.equal(sent('items.closed').length, 0)
+      click('.kpi[data-kpi="waiting"]')
+      await until(() => root.querySelectorAll('button.item[data-number]').length === 1)
+      assert.equal(root.querySelector('button.item[data-number]')!.getAttribute('data-number'), '2')
+      click('.kpi[data-kpi="waiting"]')
+      // back to every status, the waiting group folded again as before the filter
+      await until(() => root.querySelectorAll('.group:not(.closed-group) .group-head').length === 2)
+      assert.equal(root.querySelectorAll('button.item[data-number]').length, 1)
+      click('.kpi[data-kpi="closedToday"]')
+      await until(() => !!root.querySelector('.closed-rows'))
+      assert.equal(sent('items.closed').length, 1)
+      assert.equal(root.querySelector('.kpi[data-kpi="closedToday"] .kpi-count')!.textContent, '1')
+      assert.equal(root.querySelectorAll('.closed-rows > li').length, 1)
+      assert.ok(root.querySelector('.closed-rows')!.textContent!.includes('Closed today'))
+    }
+  )
+})
+
+test('search filters as typed after a pause, marks matches, says when nothing matches, and searches closed items on request', async () => {
+  const rows = [mine({ number: 1, title: 'Release train' }), mine({ number: 2, title: 'Budget', questionId: 'q2' })]
+  await withPanel(
+    boardOf(rows),
+    {
+      'items.closed': (input: { query?: string }) => ({
+        items: input.query
+          ? [
+              {
+                hostId: 'local',
+                hostName: 'SRP',
+                bot: 'CEO',
+                number: 7,
+                title: 'Old release',
+                status: 'done',
+                lastActivityAt: 1
+              }
+            ]
+          : [],
+        total: 1,
+        hasMore: false,
+        truncated: false
+      })
+    },
+    async ({ root, window, sent, press }) => {
+      press(window.document.body, '/')
+      const input = root.querySelector<HTMLInputElement>('.search-input')!
+      assert.equal(window.document.activeElement, input)
+      input.value = 'RELEASE'
+      input.dispatchEvent(new window.Event('input', { bubbles: true }))
+      await until(() => root.querySelectorAll('button.item[data-number]').length === 1)
+      assert.equal(root.querySelector('button.item[data-number] mark')!.textContent, 'Release')
+      input.value = 'nothing-like-this'
+      input.dispatchEvent(new window.Event('input', { bubbles: true }))
+      await until(() => !!root.querySelector('.search-empty'))
+      assert.ok(root.textContent!.includes(t().panel.searchNone('nothing-like-this')))
+      input.value = 'release'
+      input.dispatchEvent(new window.Event('input', { bubbles: true }))
+      await until(() => !!root.querySelector('.search-summary .link'))
+      assert.equal(sent('items.closed').length, 0)
+      ;(root.querySelector('.search-summary .link') as HTMLButtonElement).click()
+      await until(() => !!root.querySelector('.closed-rows'))
+      assert.deepEqual(sent('items.closed'), [{ query: 'release', offset: 0, limit: 100 }])
+      assert.equal(root.querySelector('.closed-rows mark')!.textContent, 'release')
+    }
+  )
+})
+
+test('fold settings set the groups that start open, and a group the person opens stays open across refreshes', async () => {
+  const rows = [
+    mine({ number: 1 }),
+    mine({ number: 2, status: 'in_progress', questionId: null, quickReply: null }),
+    mine({
+      number: 3,
+      status: 'in_progress',
+      questionId: null,
+      quickReply: null,
+      createdAt: Date.now() - 40 * 86_400_000
+    })
+  ]
+  await withPanel(
+    boardOf(rows),
+    {},
+    async ({ root, post, settle }) => {
+      await until(() => !root.querySelector('.rows'))
+      const head = (label: string) =>
+        [...root.querySelectorAll<HTMLButtonElement>('.group-head')].find((h) => h.textContent!.includes(label))!
+      head(t().status.in_progress).click()
+      await until(() => !!root.querySelector('.more.older'))
+      assert.equal(root.querySelector('.more.older')!.textContent!.trim(), t().panel.olderFold(1))
+      assert.equal(root.querySelectorAll('button.item[data-number]').length, 1)
+      post(boardOf(rows.map((row) => ({ ...row, version: 2 }))))
+      await settle()
+      assert.equal(head(t().status.in_progress).getAttribute('aria-expanded'), 'true')
+      assert.equal(head(t().status.needs_you).getAttribute('aria-expanded'), 'false')
+      assert.equal(root.querySelector('.closed-group .group-head')!.getAttribute('aria-expanded'), 'false')
+    },
+    { foldGroups: 'none', foldOlderDays: 30, foldClosed: true }
+  )
+})
+
+test('the running-workers chip updates in place when the count changes', async () => {
+  const of = mine({ workers: [{ id: 'w1', title: 'codex: build', state: 'running' }] })
+  await withPanel(boardOf([of]), {}, async ({ root, post, settle }) => {
+    const chip = root.querySelector('.worker-chip')!
+    assert.ok(chip.textContent!.includes(t().panel.workersRunning(1)))
+    post(
+      boardOf([
+        {
+          ...of,
+          workers: [
+            { id: 'w1', title: 'codex: build', state: 'running' },
+            { id: 'w2', title: 'claude: review', state: 'working' }
+          ]
+        }
+      ])
+    )
+    await settle()
+    assert.equal(root.querySelector('.worker-chip'), chip)
+    assert.ok(chip.textContent!.includes(t().panel.workersRunning(2)))
+  })
+})
+
+// as Orca reads it: closed at its last activity unless the row says otherwise
+const closedRow = (fields: Partial<ClosedItemSummary> = {}): ClosedItemSummary => {
+  const at = fields.lastActivityAt ?? Date.now()
+  return {
+    hostId: 'local',
+    hostName: 'SRP',
+    bot: 'CEO',
+    number: 9,
+    title: 'Closed here',
+    status: 'done',
+    lastActivityAt: at,
+    closedAt: at,
+    ...fields
+  }
+}
+const closedPage = (items: ClosedItemSummary[], fields: Partial<ClosedPage> = {}): ClosedPage => ({
+  items,
+  total: items.length,
+  hasMore: false,
+  truncated: false,
+  ...fields
+})
+const typeSearch = (root: HTMLElement, window: JSDOM['window'], value: string) => {
+  const input = root.querySelector<HTMLInputElement>('.search-input')!
+  input.value = value
+  input.dispatchEvent(new window.Event('input', { bubbles: true }))
+}
+const key = (window: JSDOM['window'], target: Element, init: KeyboardEventInit & { keyCode?: number }) => {
+  target.dispatchEvent(new window.KeyboardEvent('keydown', { bubbles: true, cancelable: true, ...init }))
+}
+
+test('closed rows of a host taken off the selection leave the panel, and a page read for the old selection is dropped', async () => {
+  let release!: () => void
+  const held = new Promise<void>((resolve) => (release = resolve))
+  let calls = 0
+  await withPanel(
+    boardOf([mine()]),
+    {
+      'items.closed': async () => {
+        if (++calls === 2) await held
+        return closedPage([
+          closedRow({ title: 'Local closed' }),
+          closedRow({ hostId: REMOTE, hostName: 'MyHome', title: 'Remote closed' })
+        ])
+      }
+    },
+    async ({ root, click, post, settle, sent }) => {
+      click('.kpi[data-kpi="closedToday"]')
+      await until(() => root.textContent!.includes('Remote closed'))
+      assert.equal(root.querySelector('.kpi[data-kpi="closedToday"] .kpi-count')!.textContent, '2')
+      post(boardOf([mine()], { selectedHosts: ['local'] }))
+      // forgotten as the board arrives: the first render of the new selection shows none of it
+      await new Promise<void>((done) => setImmediate(done))
+      assert.ok(!root.textContent!.includes('Remote closed'))
+      // what was read for the earlier selection is read anew, never shown for this one
+      assert.ok(!root.textContent!.includes('Local closed'))
+      assert.ok(root.querySelector('[data-load-closed]'))
+      assert.equal(root.querySelector('.kpi[data-kpi="closedToday"] .kpi-count')!.textContent, '—')
+      click('[data-load-closed]')
+      await until(() => sent('items.closed').length === 2)
+      post(boardOf([mine()]))
+      await settle()
+      release()
+      await settle()
+      await settle()
+      assert.ok(!root.textContent!.includes('Remote closed'))
+      assert.ok(!root.textContent!.includes('Local closed'))
+    }
+  )
+})
+
+test('an open preview gives way once its bot fails to read, and its body is no longer searched', async () => {
+  const of = mine({ version: 3 })
+  of.preview = previewOf(of)
+  await withPanel(
+    boardOf([of]),
+    { 'item.show': () => new Promise(() => undefined) },
+    async ({ root, click, post, window }) => {
+      click('button.item')
+      await until(() => root.textContent!.includes('Preview body'))
+      typeSearch(root, window, 'preview body')
+      await until(() => !!root.querySelector('.search-summary'))
+      typeSearch(root, window, '')
+      await until(() => !root.querySelector('.search-summary'))
+      // the same version and question, but the list of its bot could not be read this time
+      post(boardOf([of], { failures: [{ hostId: 'local', bot: 'CEO', reason: 'list failed' }] }))
+      await until(() => !root.textContent!.includes('Preview body'))
+      assert.ok(root.querySelector('.detail .skeleton'))
+      typeSearch(root, window, 'preview body')
+      await until(() => !!root.querySelector('.search-empty'))
+    }
+  )
+})
+
+test('a closed search keeps its own pages: more asks the same search further, and an empty one leaves the list unread', async () => {
+  await withPanel(
+    boardOf([mine()]),
+    {
+      'items.closed': (input: { query?: string; offset?: number }) =>
+        input.query === 'release'
+          ? closedPage([closedRow({ number: 20 + (input.offset ?? 0), title: `Old release ${input.offset ?? 0}` })], {
+              total: 2,
+              hasMore: !input.offset
+            })
+          : input.query
+            ? closedPage([])
+            : closedPage([closedRow({ title: 'Closed today' })])
+    },
+    async ({ root, window, sent, click }) => {
+      typeSearch(root, window, 'Release')
+      await until(() => !!root.querySelector('.search-empty .link'))
+      click('.search-empty .link')
+      await until(() => root.textContent!.includes('Old release 0'))
+      const more = () =>
+        [...root.querySelectorAll<HTMLButtonElement>('.closed-body .more')].find(
+          (button) => button.textContent!.trim() === t().panel.closedMore
+        )
+      await until(() => !!more())
+      more()!.click()
+      await until(() => root.textContent!.includes('Old release 1'))
+      assert.deepEqual(sent('items.closed'), [
+        { query: 'release', offset: 0, limit: 100 },
+        { query: 'release', offset: 1, limit: 100 }
+      ])
+      typeSearch(root, window, 'zzz')
+      await until(() => !!root.querySelector('.search-empty .link'))
+      click('.search-empty .link')
+      await until(() => sent('items.closed').length === 3)
+      typeSearch(root, window, '')
+      await until(() => !root.querySelector('.search-empty'))
+      // the empty search said nothing of the whole list: the tile reads it
+      click('.kpi[data-kpi="closedToday"]')
+      await until(() => sent('items.closed').length === 4)
+      assert.deepEqual(sent('items.closed')[3], { offset: 0, limit: 100 })
+      await until(() => root.querySelector('.kpi[data-kpi="closedToday"] .kpi-count')!.textContent === '1')
+    }
+  )
+})
+
+test('an unknown outcome outlives its row leaving with its host, and only its own button sends it again', async () => {
+  const of = mine({ version: 1 })
+  const other = mine({ number: 2, version: 1, questionId: 'q2', title: 'Second decision' })
+  let finish!: (value: { sent: boolean; outcome?: 'unknown'; error?: string }) => void
+  const local = boardOf([of, other])
+  const away = boardOf([theirs()], { selectedHosts: [REMOTE] })
+  await withPanel(
+    local,
+    {
+      'item.show': (input: { number: number }) => detailOf(input.number === 1 ? of : other, { version: 1 }),
+      'item.answer': () => new Promise((resolve) => (finish = resolve))
+    },
+    async ({ root, click, sent, window, post, settle }) => {
+      const answer = async (row: BotItem) => {
+        click(`button.item[data-number="${row.key}"]`)
+        await until(() => !!root.querySelector('input.own'))
+        const input = root.querySelector<HTMLInputElement>('input.own')!
+        input.value = 'Later'
+        input.dispatchEvent(new window.Event('input', { bubbles: true }))
+        await until(() => !root.querySelector<HTMLButtonElement>('.send-answer')!.disabled)
+        click('.send-answer')
+      }
+      // recorded while the row is on screen, then its host leaves and comes back
+      await answer(of)
+      await until(() => sent('item.answer').length === 1)
+      finish({ sent: false, outcome: 'unknown', error: 'x' })
+      await until(() => !!root.querySelector('.detail [role="alert"]'))
+      click(`button.item[data-number="${of.key}"]`)
+      await until(() => !root.querySelector('.detail'))
+      post(away)
+      await until(() => !rowOf(root, of.key))
+      post(local)
+      await until(() => !!rowOf(root, of.key))
+      await settle()
+      assert.ok(root.querySelector(`#item-${of.key} .quickbar`))
+      assert.equal(root.querySelector(`#item-${of.key} .quickbar .send`), null)
+      // an answer under way when its host leaves: its unknown outcome is kept for when it comes back
+      await answer(other)
+      await until(() => sent('item.answer').length === 2)
+      click(`button.item[data-number="${other.key}"]`)
+      await until(() => !root.querySelector('.detail'))
+      post(away)
+      await until(() => !rowOf(root, other.key))
+      finish({ sent: false, outcome: 'unknown', error: 'x' })
+      await settle()
+      post(local)
+      await until(() => !!rowOf(root, other.key))
+      await settle()
+      assert.ok(root.querySelector(`#item-${other.key} .quickbar`))
+      assert.equal(root.querySelector(`#item-${other.key} .quickbar .send`), null)
+      // Enter in the answer field never sends again: the button that says so does
+      click(`button.item[data-number="${other.key}"]`)
+      await until(() => root.querySelector('.send-answer')?.textContent?.trim() === t().panel.act.resend)
+      const input = root.querySelector<HTMLInputElement>('input.own')!
+      assert.equal(input.value, 'Later')
+      key(window, input, { key: 'Enter' })
+      await settle()
+      assert.equal(sent('item.answer').length, 2)
+      click('.send-answer')
+      await until(() => sent('item.answer').length === 3)
+    }
+  )
+})
+
+test('an Enter that confirms Korean input never sends a comment, an answer, or clears the search', async () => {
+  const of = mine({ version: 3, webhookConfigured: true })
+  await withPanel(
+    boardOf([of]),
+    {
+      'item.show': () => detailOf(of, { version: 3 }),
+      'item.action': () => ({ sent: false, outcome: 'unknown', error: 'x' }),
+      'item.answer': () => ({ sent: true })
+    },
+    async ({ root, click, sent, window, settle }) => {
+      click('button.item')
+      await until(() => !!root.querySelector('.action-bar') && !!root.querySelector('input.own'))
+      const answer = root.querySelector<HTMLInputElement>('.ask-block input.own')!
+      answer.value = '나중에'
+      answer.dispatchEvent(new window.Event('input', { bubbles: true }))
+      await until(() => !root.querySelector<HTMLButtonElement>('.send-answer')!.disabled)
+      key(window, answer, { key: 'Enter', isComposing: true })
+      key(window, answer, { key: 'Enter', keyCode: 229 })
+      key(window, answer, { key: 'Enter', repeat: true })
+      await settle()
+      assert.equal(sent('item.answer').length, 0)
+      key(window, answer, { key: 'Enter' })
+      await until(() => sent('item.answer').length === 1)
+      const typeComment = async (text: string) => {
+        click('.act[data-action="comment"]')
+        await until(() => !!root.querySelector('.action-form input'))
+        const comment = root.querySelector<HTMLInputElement>('.action-form input')!
+        comment.value = text
+        comment.dispatchEvent(new window.Event('input', { bubbles: true }))
+        await settle()
+        return comment
+      }
+      const comment = await typeComment('확인했습니다')
+      key(window, comment, { key: 'Enter', isComposing: true })
+      key(window, comment, { key: 'Enter', keyCode: 229 })
+      key(window, comment, { key: 'Enter', repeat: true })
+      await settle()
+      assert.equal(sent('item.action').length, 0)
+      key(window, comment, { key: 'Enter' })
+      await until(() => sent('item.action').length === 1)
+      assert.equal(sent('item.action')[0]!.text, '확인했습니다')
+      // after an outcome nobody confirmed, Enter no longer sends: only the button that says so
+      await until(() => root.textContent!.includes(t().panel.act.unknown))
+      const again = await typeComment('다시')
+      key(window, again, { key: 'Enter' })
+      await settle()
+      assert.equal(sent('item.action').length, 1)
+      click('.act[data-submit="comment"]')
+      await until(() => sent('item.action').length === 2)
+      typeSearch(root, window, '검색')
+      const search = root.querySelector<HTMLInputElement>('.search-input')!
+      key(window, search, { key: 'Escape', isComposing: true })
+      await settle()
+      assert.equal(search.value, '검색')
+    }
+  )
+})
+
+test('a row preview is on screen before item.show is asked for', async () => {
+  const of = mine({ version: 3 })
+  of.preview = previewOf(of)
+  const drawnFirst: boolean[] = []
+  let root!: HTMLElement
+  await withPanel(
+    boardOf([of]),
+    {
+      'item.show': () => {
+        drawnFirst.push(root.textContent!.includes('Preview body'))
+        return detailOf(of, { version: 3, description: 'Read body' })
+      }
+    },
+    async (panel) => {
+      root = panel.root
+      panel.click('button.item')
+      await until(() => root.textContent!.includes('Read body'))
+      assert.deepEqual(drawnFirst, [true])
+    }
+  )
+})
+
+test('an item another surface asks to show comes out from behind a search, another tile, or its older fold', async () => {
+  const rows = [
+    mine({ number: 1, title: 'Local decision' }),
+    mine({ number: 2, title: 'Budget', questionId: 'q2', status: 'waiting', quickReply: null }),
+    mine({ number: 3, title: 'Ancient', questionId: 'q3', createdAt: Date.now() - 40 * 86_400_000 })
+  ]
+  await withPanel(
+    boardOf(rows),
+    { 'item.show': (input: { number: number }) => detailOf(rows[input.number - 1]!) },
+    async ({ root, window, emit, click }) => {
+      await until(() => !!root.querySelector('.more.older'))
+      assert.equal(rowOf(root, '3'), null)
+      typeSearch(root, window, 'budget')
+      await until(() => !rowOf(root, '1'))
+      emit('item.focus', { number: 1 })
+      await until(() => !!root.querySelector('#item-1 .detail'))
+      assert.equal(root.querySelector<HTMLInputElement>('.search-input')!.value, '')
+      click('.kpi[data-kpi="waiting"]')
+      await until(() => !rowOf(root, '1'))
+      emit('item.focus', { number: 1 })
+      await until(() => !!rowOf(root, '1'))
+      emit('item.focus', { number: 3 })
+      await until(() => !!root.querySelector('#item-3 .detail'))
+    },
+    { foldOlderDays: 30 }
+  )
+})
+
+test('the workers chip counts every running worker, even those a board cut to fit no longer lists', async () => {
+  const of = mine({
+    workers: Array.from({ length: 8 }, (_, at) => ({ id: `w${at}`, title: null, state: 'done' })),
+    runningWorkerCount: 12
+  })
+  await withPanel(boardOf([of]), {}, async ({ root }) => {
+    assert.ok(root.querySelector('.worker-chip')!.textContent!.includes(t().panel.workersRunning(12)))
+  })
+})
+
+test('a closed search past the byte budget is not sent, and says why', async () => {
+  await withPanel(
+    boardOf([mine()]),
+    { 'items.closed': () => closedPage([]) },
+    async ({ root, window, click, settle, sent }) => {
+      typeSearch(root, window, '가'.repeat(200))
+      await until(() => !!root.querySelector('.search-empty .link'))
+      click('.search-empty .link')
+      await settle()
+      assert.equal(sent('items.closed').length, 0)
+      assert.equal(root.querySelector('.search-error')!.textContent, t().panel.searchTooLong(512))
+    }
+  )
+})
+
+test('a body item.show already read is searched, for a row that carried none', async () => {
+  const of = mine({ version: 3 })
+  await withPanel(
+    boardOf([of, mine({ number: 2, questionId: 'q2', title: 'Budget' })]),
+    { 'item.show': () => detailOf(of, { version: 3, description: 'The quarterly roadmap' }) },
+    async ({ root, click, window }) => {
+      typeSearch(root, window, 'roadmap')
+      await until(() => !!root.querySelector('.search-empty'))
+      typeSearch(root, window, '')
+      await until(() => !root.querySelector('.search-empty'))
+      click('button.item')
+      await until(() => root.textContent!.includes('The quarterly roadmap'))
+      typeSearch(root, window, 'roadmap')
+      await until(() => root.querySelectorAll('button.item[data-number]').length === 1)
+      assert.equal(rowOf(root, '1').getAttribute('data-number'), '1')
+    }
+  )
+})
+
+test('a second search finds the closed rows an earlier one read, with no request of its own', async () => {
+  await withPanel(
+    boardOf([mine()]),
+    {
+      'items.closed': (input: { query?: string }) =>
+        closedPage(input.query === 'release' ? [closedRow({ number: 30, title: 'Release roadmap' })] : [])
+    },
+    async ({ root, window, click, sent }) => {
+      typeSearch(root, window, 'release')
+      await until(() => !!root.querySelector('.search-empty .link'))
+      click('.search-empty .link')
+      await until(() => !!root.querySelector('.closed-rows'))
+      typeSearch(root, window, 'roadmap')
+      await until(() => root.querySelector('.closed-rows mark')?.textContent === 'roadmap')
+      assert.ok(root.querySelector('.closed-rows')!.textContent!.includes('Release roadmap'))
+      assert.ok(root.querySelector('.search-summary'))
+      assert.equal(sent('items.closed').length, 1)
+      // the first search keeps its own cursor: back to it, it is still read
+      typeSearch(root, window, 'release')
+      await until(() => root.querySelector('.closed-rows mark')?.textContent === 'Release')
+      assert.equal(sent('items.closed').length, 1)
+    }
+  )
+})
+
+for (const via of ['search', 'list'] as const)
+  test(`a closed row reopened while the next page of the ${via} is under way leaves no row unread`, async () => {
+    // the server's list, one row a page: the row the board shows open again leaves it
+    let list = [9, 10, 11]
+    let gate: Promise<void> | null = null
+    let early = false
+    const pageAt = (offset: number) =>
+      closedPage(
+        list.slice(offset, offset + 1).map((number) => closedRow({ number, title: `Old release ${number}` })),
+        { total: list.length, hasMore: offset + 1 < list.length }
+      )
+    const reopened = mine({ number: 9, title: 'Reopened', questionId: 'q9' })
+    await withPanel(
+      boardOf([mine()]),
+      {
+        'items.closed': async (input: { offset?: number }) => {
+          // read before the row reopened, or after: both must land right
+          const before = early ? pageAt(input.offset ?? 0) : null
+          if (gate) await gate
+          return before ?? pageAt(input.offset ?? 0)
+        }
+      },
+      async ({ root, window, click, sent, post, settle }) => {
+        const more = () =>
+          [...root.querySelectorAll<HTMLButtonElement>('.closed-body .more')].find(
+            (button) => button.textContent!.trim() === t().panel.closedMore
+          )
+        const offsets = () => sent('items.closed').map((input) => input.offset)
+        if (via === 'search') {
+          typeSearch(root, window, 'old release')
+          await until(() => !!root.querySelector('.search-empty .link'))
+          click('.search-empty .link')
+        } else {
+          click('.closed-group .group-head')
+          await until(() => !!root.querySelector('[data-load-closed]'))
+          click('[data-load-closed]')
+        }
+        await until(() => root.textContent!.includes('Old release 9') && !!more())
+        let release!: () => void
+        gate = new Promise((resolve) => (release = resolve))
+        more()!.click()
+        await until(() => sent('items.closed').length === 2)
+        list = [10, 11]
+        post(boardOf([mine(), reopened]))
+        await settle()
+        gate = null
+        release()
+        await until(() => root.textContent!.includes('Old release 10') && !!more())
+        more()!.click()
+        await until(() => root.textContent!.includes('Old release 11'))
+        assert.ok(!root.querySelector('.closed-rows')!.textContent!.includes('Old release 9'))
+        assert.deepEqual(offsets(), [0, 1, 0, 1])
+        // a first page the server listed before the row reopened, landing after the board says so
+        if (via === 'list') {
+          list = [9, 10, 11]
+          post(boardOf([mine()]))
+          await settle()
+          early = true
+          gate = new Promise((resolve) => (release = resolve))
+          click('.icon-button[aria-busy]')
+          await until(() => offsets().length === 5)
+          list = [10, 11]
+          post(boardOf([mine(), reopened]))
+          await settle()
+          early = false
+          gate = null
+          release()
+          await until(() => !!more() && !root.querySelector('.closed-body [role="status"]'))
+          more()!.click()
+          await until(() => root.textContent!.includes('Old release 10'))
+          assert.equal(offsets()[5], 0)
+        }
+      }
+    )
+  })
+
+test('a board cut to fit the bridge never clears an unknown outcome: only a whole board that lacks the row does', async () => {
+  const of = mine({ version: 1 })
+  const other = mine({ number: 2, version: 1, questionId: 'q2', title: 'Second decision' })
+  const local = boardOf([of, other])
+  await withPanel(
+    local,
+    {
+      'item.show': (input: { number: number }) => detailOf(input.number === 1 ? of : other, { version: 1 }),
+      'item.answer': () => ({ sent: false, outcome: 'unknown', error: 'x' })
+    },
+    async ({ root, click, window, post, settle }) => {
+      click(`button.item[data-number="${of.key}"]`)
+      await until(() => !!root.querySelector('input.own'))
+      const input = root.querySelector<HTMLInputElement>('input.own')!
+      input.value = 'Later'
+      input.dispatchEvent(new window.Event('input', { bubbles: true }))
+      await until(() => !root.querySelector<HTMLButtonElement>('.send-answer')!.disabled)
+      click('.send-answer')
+      await until(() => !!root.querySelector('.detail [role="alert"]'))
+      click(`button.item[data-number="${of.key}"]`)
+      await until(() => !root.querySelector('.detail'))
+      // the same selection and hosts, every host read, but the board was cut and this row left out
+      post(boardOf([other], { truncated: true }))
+      await until(() => !rowOf(root, of.key))
+      await settle()
+      post(local)
+      await until(() => !!rowOf(root, of.key))
+      await settle()
+      assert.ok(root.querySelector(`#item-${of.key} .quickbar`))
+      assert.equal(root.querySelector(`#item-${of.key} .quickbar .send`), null)
+      // a whole board without the row says it is gone
+      post(boardOf([other]))
+      await until(() => !rowOf(root, of.key))
+      await settle()
+      post(local)
+      await until(() => !!root.querySelector(`#item-${of.key} .quickbar .send`))
+    }
+  )
+})
+
+test('two boards in one turn that leave and pick a host again still drop a page read before them', async () => {
+  let release!: () => void
+  const held = new Promise<void>((resolve) => (release = resolve))
+  await withPanel(
+    boardOf([mine()]),
+    {
+      'items.closed': async () => {
+        await held
+        return closedPage([closedRow({ hostId: REMOTE, hostName: 'MyHome', title: 'Remote closed' })])
+      }
+    },
+    async ({ root, click, post, settle, sent }) => {
+      click('.kpi[data-kpi="closedToday"]')
+      await until(() => sent('items.closed').length === 1)
+      post(boardOf([mine()], { selectedHosts: ['local'] }))
+      post(boardOf([mine()]))
+      await settle()
+      release()
+      await settle()
+      await settle()
+      assert.ok(!root.textContent!.includes('Remote closed'))
+      assert.equal(root.querySelector('.kpi[data-kpi="closedToday"] .kpi-count')!.textContent, '—')
+    }
+  )
+})
+
+test('a body read for an earlier version is not searched once the row moved on', async () => {
+  const of = mine({ version: 3 })
+  await withPanel(
+    boardOf([of]),
+    { 'item.show': () => detailOf(of, { version: 3, description: 'The obsolete roadmap' }) },
+    async ({ root, click, window, post, settle }) => {
+      click('button.item')
+      await until(() => root.textContent!.includes('The obsolete roadmap'))
+      click('button.item')
+      await until(() => !root.querySelector('.detail'))
+      typeSearch(root, window, 'obsolete')
+      await until(() => !!root.querySelector('.search-summary'))
+      typeSearch(root, window, '')
+      await until(() => !root.querySelector('.search-summary'))
+      // the same question, a later version, folded: not read again until opened
+      post(boardOf([{ ...of, version: 4 }]))
+      await settle()
+      typeSearch(root, window, 'obsolete')
+      await until(() => !!root.querySelector('.search-empty'))
+    }
+  )
+})
+
+test('a late answer to an earlier search leaves the byte-budget error of the current one on screen', async () => {
+  let release!: () => void
+  const held = new Promise<void>((resolve) => (release = resolve))
+  await withPanel(
+    boardOf([mine()]),
+    {
+      'items.closed': async () => {
+        await held
+        return closedPage([])
+      }
+    },
+    async ({ root, window, click, settle, sent }) => {
+      typeSearch(root, window, 'abc')
+      await until(() => !!root.querySelector('.search-empty .link'))
+      click('.search-empty .link')
+      await until(() => sent('items.closed').length === 1)
+      typeSearch(root, window, '가'.repeat(200))
+      await until(() => !!root.querySelector<HTMLButtonElement>('.search-empty .link:not([disabled])'))
+      click('.search-empty .link')
+      await until(() => !!root.querySelector('.search-error'))
+      release()
+      await settle()
+      await settle()
+      assert.equal(root.querySelector('.search-error')?.textContent, t().panel.searchTooLong(512))
+      assert.equal(sent('items.closed').length, 1)
+    }
+  )
+})
+
+test('a closed page that carries a host outside the selection shows only the selected hosts', async () => {
+  await withPanel(
+    boardOf([mine()], { selectedHosts: ['local'] }),
+    {
+      'items.closed': () =>
+        closedPage([
+          closedRow({ title: 'Local closed' }),
+          closedRow({ hostId: REMOTE, hostName: 'MyHome', title: 'Remote closed' })
+        ])
+    },
+    async ({ root, click, window }) => {
+      click('.kpi[data-kpi="closedToday"]')
+      await until(() => root.textContent!.includes('Local closed'))
+      assert.ok(!root.textContent!.includes('Remote closed'))
+      assert.equal(root.querySelector('.kpi[data-kpi="closedToday"] .kpi-count')!.textContent, '1')
+      typeSearch(root, window, 'closed')
+      await until(() => !!root.querySelector('.search-summary'))
+      assert.ok(!root.textContent!.includes('Remote closed'))
+    }
+  )
+})
+
+test('a closed search asked again and answered whole drops the rows it no longer finds, but not on a partial answer', async () => {
+  const reopened = closedRow({ number: 30, title: 'Release roadmap' })
+  let searched = closedPage([reopened])
+  await withPanel(
+    boardOf([mine()]),
+    { 'items.closed': (input: { query?: string }) => (input.query ? searched : closedPage([reopened])) },
+    async ({ root, window, click, sent, settle }) => {
+      const count = () => root.querySelector('.kpi[data-kpi="closedToday"] .kpi-count')!.textContent
+      const asked = async (times: number) => {
+        await until(() => sent('items.closed').length === times)
+        await settle()
+        await until(() => !root.querySelector('.search-summary .link[disabled]'))
+      }
+      click('.kpi[data-kpi="closedToday"]')
+      await until(() => count() === '1')
+      click('.kpi[data-kpi="closedToday"]')
+      typeSearch(root, window, 'release')
+      await until(() => !!root.querySelector('.search-summary .link'))
+      click('.search-summary .link')
+      await asked(2)
+      // reopened on a board cut to fit, so the board never says so: the server no longer lists it
+      searched = closedPage([], { truncated: true })
+      click('.search-summary .link')
+      await asked(3)
+      assert.ok(root.querySelector('.closed-rows')!.textContent!.includes('Release roadmap'))
+      searched = closedPage([])
+      click('.search-summary .link')
+      await until(() => !!root.querySelector('.search-empty'))
+      assert.equal(sent('items.closed').length, 4)
+      assert.ok(!root.textContent!.includes('Release roadmap'))
+      assert.equal(count(), '0')
+    }
+  )
+})
+
+test('an open row a whole board drops reads the loaded closed list again, but a cut or failed board does not', async () => {
+  const two = mine({ number: 2, title: 'Second decision', questionId: 'q2' })
+  let closedList: ClosedItemSummary[] = []
+  await withPanel(
+    boardOf([mine(), two]),
+    { 'items.closed': () => closedPage(closedList) },
+    async ({ root, click, post, settle, sent }) => {
+      const count = () => root.querySelector('.kpi[data-kpi="closedToday"] .kpi-count')!.textContent
+      click('.kpi[data-kpi="closedToday"]')
+      await until(() => sent('items.closed').length === 1 && count() === '0')
+      click('.kpi[data-kpi="closedToday"]')
+      closedList = [closedRow({ number: 2, title: 'Second decision done' })]
+      post(boardOf([mine()], { truncated: true }))
+      await settle()
+      post(boardOf([mine(), two]))
+      await settle()
+      post(boardOf([mine()], { failures: [{ hostId: 'local', bot: 'CEO', reason: 'timed out' }] }))
+      await settle()
+      post(boardOf([mine(), two]))
+      await settle()
+      assert.equal(sent('items.closed').length, 1)
+      assert.equal(count(), '0')
+      // done or canceled: a whole board no longer holds it, and the closed list is read again
+      post(boardOf([mine()]))
+      await until(() => count() === '1')
+      assert.equal(sent('items.closed').length, 2)
+      click('.kpi[data-kpi="closedToday"]')
+      await until(() => !!root.querySelector('.closed-rows'))
+      assert.ok(root.querySelector('.closed-rows')!.textContent!.includes('Second decision done'))
+    }
+  )
 })

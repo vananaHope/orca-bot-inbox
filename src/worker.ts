@@ -559,7 +559,9 @@ const fingerprint = (board: Board) =>
     board.pollIntervalSec,
     board.counts,
     board.closedCountsComplete,
-    board.pendingActions
+    board.pendingActions,
+    board.webhookIndexError,
+    board.webhookLegacyError
   ])
 
 /** Shows this plugin's panel: no host method does, so the CLI opens it by the key Orca gave the plugin. */
@@ -727,6 +729,7 @@ export default function activate(
       board.webhooks = []
       board.webhookIndexError = true
     }
+    if (hooks.legacyUnreadable) board.webhookLegacyError = true
     if (!current() || stopped) return
     const configured = new Set(board.webhooks.filter((w) => w.configured).map(botKey))
     board.items = board.items.map((row) => (configured.has(botKey(row)) ? { ...row, webhookConfigured: true } : row))

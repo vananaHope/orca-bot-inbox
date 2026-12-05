@@ -1,6 +1,7 @@
 // Pure logic shared by the worker (reading the CLI's JSON) and the panel (grouping and sorting).
-import type { BotItem, Deadline, ItemStatus, InboxItem, LinkedPr } from './protocol'
+import type { BotItem, Deadline, ItemPreview, ItemStatus, InboxItem, LinkedPr } from './protocol'
 import { t, type RelativeDay } from './i18n.ts'
+import { toItemDetail } from './detail.ts'
 
 /** The open statuses, in the order the panel shows their groups. */
 export const STATUSES: readonly ItemStatus[] = ['needs_you', 'in_progress', 'waiting', 'planned']
@@ -189,11 +190,55 @@ function decisionsOf(raw: RawItem['question']): NonNullable<BotItem['decisions']
     return [{ question, replies }]
   })
 }
+/** A closed-items search past this many UTF-8 bytes is refused, by the panel before it asks and by the worker. */
+export const CLOSED_QUERY_BYTES = 512
+export const queryBytes = (query: string) => new TextEncoder().encode(query).length
+
+/** A preview past this size stays on the worker side: the detail waits for `item.show` as before. */
+export const PREVIEW_BYTES = 12 * 1024
+
+/**
+ * The detail the list row already holds, or null when it cannot stand for it: an older Orca that
+ * leaves a field out, a row with neither description nor question, or one too large to post.
+ */
+export function previewOf(bot: string, raw: RawItem): ItemPreview | null {
+  const asked = raw.question
+  if (
+    !('description' in raw) ||
+    (typeof raw.version !== 'number' && typeof raw.version !== 'string') ||
+    typeof raw.uid !== 'string' ||
+    raw.owner?.name !== bot ||
+    (asked != null &&
+      (typeof asked.eventId !== 'string' || typeof asked.text !== 'string' || !Array.isArray(asked.decisions)))
+  )
+    return null
+  let detail: ReturnType<typeof toItemDetail>
+  try {
+    detail = toItemDetail({ item: { description: raw.description, question: (asked ?? null) as never } })
+  } catch {
+    // a malformed question (a null decision or reply) costs the row its preview, never the bot its list
+    return null
+  }
+  if (!detail.description && !detail.decisions.length) return null
+  const preview: ItemPreview = {
+    version: raw.version,
+    questionEventId: detail.questionEventId,
+    description: detail.description,
+    decisions: detail.decisions,
+    moreDecisions: detail.moreDecisions,
+    explanation: detail.explanation
+  }
+  return new TextEncoder().encode(JSON.stringify(preview)).length <= PREVIEW_BYTES ? preview : null
+}
+
 type RawItem = {
+  description?: unknown
+  owner?: { name?: unknown } | null
   uid?: unknown
   lastEventId?: unknown
   closeNote?: unknown
   lastActivityAt?: unknown
+  closedAt?: unknown
   workers?: unknown
   version?: unknown
   number?: unknown
@@ -283,6 +328,7 @@ export function parseInboxItem(
     return null
   const decisions = decisionsOf(raw.question)
   const question = questionOf(raw.question, decisions)
+  const preview = status === 'done' || status === 'canceled' ? null : previewOf(bot, raw)
   const waitsOn = status === 'waiting' ? text(raw.wait?.text) : null
   const createdAt = typeof raw.createdAt === 'number' ? raw.createdAt : now
   const links = Array.isArray(raw.links) ? raw.links : []
@@ -302,10 +348,12 @@ export function parseInboxItem(
     workers,
     runningWorkerCount: workers.filter((w) => ['working', 'running'].includes(w.state ?? '')).length,
     lastActivityAt: typeof raw.lastActivityAt === 'number' ? raw.lastActivityAt : createdAt,
+    ...(typeof raw.closedAt === 'number' && { closedAt: raw.closedAt }),
     lastEventId: text(raw.lastEventId),
     waitNote: text(raw.wait?.text),
     closeNote: text(raw.closeNote),
     decisions,
+    ...(preview && { preview }),
     bot,
     number: raw.number,
     ...(typeof raw.version === 'number' || typeof raw.version === 'string' ? { version: raw.version } : {}),

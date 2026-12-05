@@ -413,3 +413,61 @@ test('existing migrated indexes retry legacy cleanup after a keyring outage', as
   storage.clear()
   assert.equal(await store.lookup('local', 'Deleted'), undefined)
 })
+
+test('a migration write that keeps the value but throws stays blocked until it is written again', async () => {
+  let leaky = true
+  const secrets = new Map<string, string>()
+  const storage = new Map<string, unknown>()
+  const store = new WebhookStore(
+    {
+      get: async (k) => secrets.get(k) ?? null,
+      set: async (k, v) => {
+        secrets.set(k, v)
+        if (leaky && k.endsWith(':A')) throw Error('private-path')
+      },
+      delete: async (k) => {
+        secrets.delete(k)
+      }
+    },
+    {
+      get: async (k) => (storage.get(k) ?? null) as never,
+      set: async (k, v) => {
+        storage.set(k, v)
+      }
+    },
+    () => undefined
+  )
+  secrets.set('actionWebhooks', JSON.stringify({ 'local::A': 'https://a.example/old' }))
+  await assert.rejects(store.lookup('local', 'A'))
+  assert.equal(secrets.get('actionWebhook:local:A'), 'https://a.example/old')
+  await assert.rejects(store.lookup('local', 'A'))
+  leaky = false
+  assert.equal(await store.lookup('local', 'A'), 'https://a.example/old')
+})
+
+test('an unreadable legacy key is reported until it can be read again', async () => {
+  let locked = true
+  const secrets = new Map<string, string>([['actionWebhooks', JSON.stringify({ 'local::A': 'https://a.example/x' })]])
+  const store = new WebhookStore(
+    {
+      get: async (k) => {
+        if (locked && k === 'actionWebhooks') throw Error('private-path')
+        return secrets.get(k) ?? null
+      },
+      set: async (k, v) => {
+        secrets.set(k, v)
+      },
+      delete: async (k) => {
+        secrets.delete(k)
+      }
+    },
+    { get: async () => null, set: async () => undefined },
+    () => undefined
+  )
+  assert.equal(store.legacyUnreadable, false)
+  assert.equal(await store.lookup('local', 'A'), undefined)
+  assert.equal(store.legacyUnreadable, true)
+  locked = false
+  assert.equal(await store.lookup('local', 'A'), 'https://a.example/x')
+  assert.equal(store.legacyUnreadable, false)
+})
