@@ -1659,8 +1659,11 @@ export function App() {
   async function refresh(attempt = 0, force = false): Promise<void> {
     setLoading(true)
     let retrying = false
+    // the hosts asked for when the read left: one changed since, or a change still under way, brings its own board
+    const hostsAt = hostRequest.current
     try {
       const next = await orca.plugin.request('board.load', force ? { refresh: true } : undefined, { timeoutMs: 45_000 })
+      if (hostsAt !== hostRequest.current || wanted.current !== null) return
       const key = latest.current.expanded
       const current = next.items.find((item) => item.key === key)
       detailReads.current.clear()
@@ -2268,10 +2271,11 @@ export function App() {
         acceptBoard(next)
         setError(null)
       } else if (wanted.current === null) void refresh(FIRST_READ_RETRIES)
-      say(removed ? strings.removed(entry.label) : strings.saved(entry.label))
-      // saved but not readable back: the card stays on the bot, which now says its secret cannot be read
+      // saved but not readable back: no success said, and the card stays on the bot, which says its secret cannot be read
       const unreadable = !removed && !!hookEntries(next).find((one) => one.key === entry.key)?.secretError
-      if (!unreadable && session === hookSession.current && hookNow.current.target === entry.key) closeHook()
+      if (unreadable) return 'saved'
+      say(removed ? strings.removed(entry.label) : strings.saved(entry.label))
+      if (session === hookSession.current && hookNow.current.target === entry.key) closeHook()
       return 'saved'
     } catch (failure) {
       return { error: (removed ? strings.removeFailed : strings.saveFailed)(reasonOf(failure)) }

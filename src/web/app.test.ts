@@ -3287,3 +3287,88 @@ test('a copy that finishes after another bot was picked says nothing on that bot
     }
   )
 })
+
+test('a read again after a save never undoes a host selection changed while it was under way', async () => {
+  setLanguage('en')
+  const webhooks = [hookOf({ hostId: 'local', bot: 'CEO' }), hookOf({ hostId: REMOTE, bot: 'CEO' })]
+  const both = boardOf([mine(), theirs()], { webhooks })
+  const localOnly = boardOf([mine()], { selectedHosts: ['local'], webhooks: [webhooks[0]!] })
+  const saving = deferred<Board>()
+  const reads: ReturnType<typeof deferred<Board>>[] = []
+  let first = true
+  await withPanel(
+    both,
+    {
+      'board.load': () => {
+        if (first) {
+          first = false
+          return { ...both }
+        }
+        const read = deferred<Board>()
+        reads.push(read)
+        return read.promise
+      },
+      'hosts.select': ({ hostIds }: { hostIds: string[] }) => ({ ...(hostIds.includes(REMOTE) ? both : localOnly) }),
+      'webhook.setupCommand': ({ bot }: Hook) => setupOf(bot),
+      'webhook.save': () => saving.promise
+    },
+    async ({ root, window, click, sent, settle }) => {
+      const chip = () => root.querySelector(`button.host[data-host="${REMOTE}"]`)!
+      click('.hook-toggle')
+      await until(() => !!hookUrl(root))
+      typeInto(window, hookUrl(root)!, 'https://hooks.example/local')
+      await until(() => !root.querySelector<HTMLButtonElement>('.hook-save')!.disabled)
+      click('.hook-save')
+      await until(() => sent('webhook.save').length === 1)
+      // the remote host unselected while the save runs: its answer is dropped and the board read again
+      click(`button.host[data-host="${REMOTE}"]`)
+      await until(() => chip().getAttribute('aria-pressed') === 'false' && !rowOf(root, `${REMOTE}:1`))
+      saving.resolve({ ...both })
+      await until(() => reads.length === 1)
+      // selected again before that read answers
+      click(`button.host[data-host="${REMOTE}"]`)
+      await until(() => chip().getAttribute('aria-pressed') === 'true' && !!rowOf(root, `${REMOTE}:1`))
+      reads[0]!.resolve({ ...localOnly })
+      await settle()
+      await settle()
+      assert.equal(chip().getAttribute('aria-pressed'), 'true')
+      assert.ok(rowOf(root, `${REMOTE}:1`))
+      assert.deepEqual(
+        sent('hosts.select').map((input) => input.hostIds),
+        [['local'], ['local', REMOTE]]
+      )
+
+      // a read with the selection unchanged still lands
+      click('button.icon-button[aria-busy]')
+      await until(() => reads.length === 2)
+      reads[1]!.resolve(boardOf([mine(), theirs({ title: 'Remote decision, read again' })], { webhooks }))
+      await until(() => !!root.textContent!.includes('Remote decision, read again'))
+    }
+  )
+})
+
+test('a save whose secret cannot be read back says no success, only the error the card shows', async () => {
+  setLanguage('en')
+  const webhooks = [hookOf({ hostId: 'local', bot: 'CEO' })]
+  const unreadable = [{ ...webhooks[0]!, configured: true, preview: 'https://hooks.example/…', secretError: true }]
+  await withPanel(
+    boardOf([mine()], { webhooks }),
+    {
+      'webhook.setupCommand': ({ bot }: Hook) => setupOf(bot),
+      'webhook.save': () => boardOf([mine({ webhookConfigured: true })], { webhooks: unreadable })
+    },
+    async ({ root, window, click, settle }) => {
+      click('.hook-toggle')
+      await until(() => !!hookUrl(root))
+      typeInto(window, hookUrl(root)!, 'https://hooks.example/abc')
+      await until(() => !root.querySelector<HTMLButtonElement>('.hook-save')!.disabled)
+      click('.hook-save')
+      await until(() => !!root.querySelector('.hook-secret'))
+      await settle()
+      assert.ok(root.querySelector('.hook-card'))
+      assert.equal(root.querySelector('.hook-secret')!.getAttribute('role'), 'alert')
+      assert.ok(!root.textContent!.includes(t().panel.hook.saved('CEO')))
+      assert.equal(root.querySelector('.announce')!.textContent, '')
+    }
+  )
+})
