@@ -63,7 +63,7 @@ export function defaultHook(entries: readonly HookEntry[], wanted: string | null
 }
 
 /** What failed, without any URL a message might carry. */
-const reasonOf = (failure: unknown) =>
+export const reasonOf = (failure: unknown) =>
   (failure instanceof Error ? failure.message : String(failure)).replace(/https?:\/\/\S+/gi, '…')
 
 function StatusChip({ status }: { status: HookStatus }) {
@@ -71,6 +71,10 @@ function StatusChip({ status }: { status: HookStatus }) {
   const tone = status === 'connected' ? 'success' : status === 'secretError' ? 'danger' : 'muted'
   return html`<span class=${`chip ${tone} hook-chip`} data-status=${status}>${strings[status]}</span>`
 }
+
+/** What a save or removal came to: the form clears on `saved`, shows an error, or ignores a press on a busy bot. */
+export type HookSaveResult = 'saved' | 'busy' | { error: string }
+export type HookPhase = 'saving' | 'removing'
 
 type SetupState =
   | { status: 'loading'; key: string }
@@ -83,7 +87,8 @@ export function WebhookCard({
   gone,
   onTarget,
   onClose,
-  onSaved
+  saving,
+  onSave
 }: {
   entries: HookEntry[]
   target: string | null
@@ -91,7 +96,9 @@ export function WebhookCard({
   gone: boolean
   onTarget: (key: string) => void
   onClose: () => void
-  onSaved: (board: Board, entry: HookEntry, removed: boolean) => void
+  /** Saves under way per bot, kept by the panel: a card closed and opened again still sees them. */
+  saving: Record<string, HookPhase>
+  onSave: (entry: HookEntry, url: string) => Promise<HookSaveResult>
 }) {
   const strings = t().panel.hook
   const entry = entries.find((one) => one.key === target) ?? null
@@ -114,12 +121,16 @@ export function WebhookCard({
       if (mine === generation.current) setSetup({ status: 'failed', key: of.key, error: reasonOf(failure) })
     }
   }
+  // a copy still under way for an earlier bot, shell or card says nothing about this one
+  const copying = useRef(0)
   useEffect(() => {
+    copying.current++
     setCopyNote(null)
     if (entry) void loadSetup(entry)
     else setSetup(null)
     return () => {
       generation.current++
+      copying.current++
     }
   }, [entry?.key])
 
@@ -128,7 +139,9 @@ export function WebhookCard({
   const command = ready ? (shell === 'pwsh' && pwsh ? ready.setupCommandPwsh : ready.setupCommand) : ''
   async function copy(): Promise<void> {
     if (!command) return
-    setCopyNote({ ok: await copyText(command) })
+    const mine = ++copying.current
+    const ok = await copyText(command)
+    if (mine === copying.current) setCopyNote({ ok })
   }
   const status = entry ? hookStatus(entry) : null
   const remote = !!entry && (entry.isRemote || !!ready?.isRemote)
@@ -210,6 +223,7 @@ export function WebhookCard({
                                       aria-pressed=${shell === one}
                                       onClick=${() => {
                                         setShell(one)
+                                        copying.current++
                                         setCopyNote(null)
                                       }}
                                     >
@@ -240,7 +254,7 @@ export function WebhookCard({
                         </div>`
               }
             </div>
-            <${HookForm} key=${entry.key} entry=${entry} onSaved=${onSaved} />
+            <${HookForm} key=${entry.key} entry=${entry} phase=${saving[entry.key] ?? null} onSave=${onSave} />
           </div>`
     }
   </section>`
@@ -249,44 +263,32 @@ export function WebhookCard({
 /** Step 2: the URL, masked, saved or replaced; or the webhook removed after a second press. */
 function HookForm({
   entry,
-  onSaved
+  phase,
+  onSave
 }: {
   entry: HookEntry
-  onSaved: (board: Board, entry: HookEntry, removed: boolean) => void
+  phase: HookPhase | null
+  onSave: (entry: HookEntry, url: string) => Promise<HookSaveResult>
 }) {
   const strings = t().panel.hook
   const [url, setUrl] = useState('')
-  const [phase, setPhase] = useState<'saving' | 'removing' | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [confirming, setConfirming] = useState(false)
-  // a second press, or Enter, lands before the button shows it is busy: only one request ever leaves
-  const busy = useRef(false)
   const configured = entry.configured
+  // the panel holds the one save per bot: a second press, Enter, or a card opened again while it runs sends nothing
   async function save(removing: boolean): Promise<void> {
-    if (busy.current) return
     const value = removing ? '' : url.trim()
     if (!removing) {
       if (!value) return
       if (!/^https?:\/\/[^\s/?#]+/i.test(value)) return setError(strings.invalid)
     }
-    busy.current = true
-    setPhase(removing ? 'removing' : 'saving')
     setError(null)
-    try {
-      const board = await orca.plugin.request(
-        'webhook.save',
-        { hostId: entry.hostId, bot: entry.bot, url: value },
-        { timeoutMs: 45_000 }
-      )
+    const result = await onSave(entry, value)
+    if (result === 'busy') return
+    if (result === 'saved') {
       setUrl('')
       setConfirming(false)
-      onSaved(board, entry, removing)
-    } catch (failure) {
-      setError((removing ? strings.removeFailed : strings.saveFailed)(reasonOf(failure)))
-    } finally {
-      busy.current = false
-      setPhase(null)
-    }
+    } else setError(result.error)
   }
   const id = `hook-url-${encodeURIComponent(entry.key)}`
   return html`<div class="hook-step">

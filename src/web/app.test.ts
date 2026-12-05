@@ -3106,3 +3106,184 @@ test('the webhook card scrolls its command inside itself and wraps the rest at 2
     )
   }
 })
+
+test('a save that lands after a host was unselected never brings that host back', async () => {
+  setLanguage('en')
+  const webhooks = [hookOf({ hostId: 'local', bot: 'CEO' }), hookOf({ hostId: REMOTE, bot: 'CEO' })]
+  const both = boardOf([mine(), theirs()], { webhooks })
+  const localOnly = boardOf([mine()], { selectedHosts: ['local'], webhooks: [webhooks[0]!] })
+  // what the worker reads now: both hosts until the person unselects the remote one
+  let server = both
+  const saving = deferred<Board>()
+  await withPanel(
+    both,
+    {
+      'board.load': () => ({ ...server }),
+      'hosts.select': () => {
+        server = localOnly
+        return { ...localOnly }
+      },
+      'webhook.setupCommand': ({ bot }: Hook) => setupOf(bot),
+      'webhook.save': () => saving.promise
+    },
+    async ({ root, window, click, sent, settle }) => {
+      const chip = () => root.querySelector(`button.host[data-host="${REMOTE}"]`)!
+      click('.hook-toggle')
+      await until(() => !!hookUrl(root))
+      assert.equal(hookTarget(root, 'local', 'CEO').getAttribute('aria-pressed'), 'true')
+      typeInto(window, hookUrl(root)!, 'https://hooks.example/local')
+      await until(() => !root.querySelector<HTMLButtonElement>('.hook-save')!.disabled)
+      click('.hook-save')
+      await until(() => sent('webhook.save').length === 1)
+      click(`button.host[data-host="${REMOTE}"]`)
+      await until(() => chip().getAttribute('aria-pressed') === 'false' && !rowOf(root, `${REMOTE}:1`))
+      // the answer was read with both hosts selected
+      saving.resolve(
+        boardOf([{ ...mine(), webhookConfigured: true }, theirs()], {
+          webhooks: [{ ...webhooks[0]!, configured: true, preview: 'https://hooks.example/…' }, webhooks[1]!]
+        })
+      )
+      await until(() => !root.querySelector('.hook-card'))
+      await settle()
+      await settle()
+      assert.equal(chip().getAttribute('aria-pressed'), 'false')
+      assert.equal(rowOf(root, `${REMOTE}:1`), null)
+      assert.equal(root.querySelector('.announce')!.textContent, t().panel.hook.saved('CEO · SRP'))
+    }
+  )
+})
+
+test('a save under way survives the card closing: opened again it sends nothing twice and is never folded by it', async () => {
+  setLanguage('en')
+  const webhooks = [hookOf({ hostId: 'local', bot: 'CEO' })]
+  const saving = deferred<Board>()
+  await withPanel(
+    boardOf([mine()], { webhooks }),
+    { 'webhook.setupCommand': ({ bot }: Hook) => setupOf(bot), 'webhook.save': () => saving.promise },
+    async ({ root, window, click, sent, settle }) => {
+      click('.hook-toggle')
+      await until(() => !!hookUrl(root))
+      typeInto(window, hookUrl(root)!, 'https://hooks.example/first')
+      await until(() => !root.querySelector<HTMLButtonElement>('.hook-save')!.disabled)
+      click('.hook-save')
+      await until(() => sent('webhook.save').length === 1)
+      click('.hook-close')
+      await until(() => !root.querySelector('.hook-card'))
+      click('.hook-toggle')
+      await until(() => !!hookUrl(root))
+      // the same bot, still saving: its buttons say so and nothing more leaves
+      await until(() => root.querySelector('.hook-save')?.textContent?.trim() === t().panel.hook.saving)
+      typeInto(window, hookUrl(root)!, 'https://hooks.example/second')
+      await settle()
+      root.querySelector<HTMLButtonElement>('.hook-save')!.click()
+      hookUrl(root)!.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+      await settle()
+      assert.equal(sent('webhook.save').length, 1)
+
+      saving.resolve(
+        boardOf([{ ...mine(), webhookConfigured: true }], {
+          webhooks: [{ ...webhooks[0]!, configured: true, preview: 'https://hooks.example/…' }]
+        })
+      )
+      await until(() => root.querySelector('.announce')?.textContent === t().panel.hook.saved('CEO'))
+      await settle()
+      // the earlier session's answer neither folds this card nor clears what was typed in it
+      assert.ok(root.querySelector('.hook-card'))
+      assert.equal(hookUrl(root)!.value, 'https://hooks.example/second')
+      assert.equal(root.querySelector<HTMLButtonElement>('.hook-save')!.textContent!.trim(), 'Replace')
+      assert.equal(root.querySelector<HTMLButtonElement>('.hook-save')!.disabled, false)
+    }
+  )
+})
+
+test('a closed item acts, or offers the card, as its bot’s webhook stands now, not as the row was read', async () => {
+  setLanguage('en')
+  const webhooks = [hookOf({ hostId: 'local', bot: 'CEO' })]
+  const connected = [{ ...webhooks[0]!, configured: true, preview: 'https://hooks.example/…' }]
+  await withPanel(
+    boardOf([mine()], { webhooks }),
+    {
+      'items.closed': () => closedPage([closedRow({ webhookConfigured: false })]),
+      'webhook.setupCommand': ({ bot }: Hook) => setupOf(bot),
+      'webhook.save': ({ url }: { url: string }) =>
+        boardOf([{ ...mine(), webhookConfigured: url !== '' }], { webhooks: url ? connected : webhooks })
+    },
+    async ({ root, window, click, sent }) => {
+      const acts = () => [...root.querySelectorAll<HTMLButtonElement>('.closed-rows .action-bar .act')]
+      click('.closed-group .group-head')
+      await until(() => !!root.querySelector('[data-load-closed]'))
+      click('[data-load-closed]')
+      await until(() => !!root.querySelector('.closed-item'))
+      click('.closed-item')
+      await until(() => !!root.querySelector('.closed-rows .hook-open'))
+      assert.ok(acts().length === 2 && acts().every((button) => button.disabled))
+      click('.closed-rows .hook-open')
+      await until(() => !!hookUrl(root))
+      typeInto(window, hookUrl(root)!, 'https://hooks.example/closed')
+      await until(() => !root.querySelector<HTMLButtonElement>('.hook-save')!.disabled)
+      click('.hook-save')
+      await until(() => !root.querySelector('.hook-card'))
+      // Reopen and Comment work at once; the row itself was not read again
+      await until(() => acts().every((button) => !button.disabled))
+      assert.equal(root.querySelector('.closed-rows .hook-open'), null)
+      assert.equal(sent('items.closed').length, 1)
+
+      click('.hook-toggle')
+      await until(() => !!root.querySelector('.hook-remove'))
+      click('.hook-remove')
+      await until(() => !!root.querySelector('.hook-remove-confirm'))
+      click('.hook-remove-confirm')
+      await until(() => !root.querySelector('.hook-card'))
+      await until(() => acts().every((button) => button.disabled))
+      assert.ok(root.querySelector('.closed-rows .hook-open'))
+      assert.equal(sent('items.closed').length, 1)
+    }
+  )
+})
+
+test('a copy that finishes after another bot was picked says nothing on that bot', async () => {
+  setLanguage('en')
+  const webhooks = [hookOf({ hostId: 'local', bot: 'CEO' }), hookOf({ hostId: REMOTE, bot: 'CEO' })]
+  await withPanel(
+    boardOf([mine()], { webhooks }),
+    { 'webhook.setupCommand': ({ bot, hostId }: Hook) => setupOf(bot, hostId !== 'local') },
+    async ({ root, window, click, settle }) => {
+      const copies: { text: string; done: ReturnType<typeof deferred<void>> }[] = []
+      Object.defineProperty(window.navigator, 'clipboard', {
+        value: {
+          writeText: (text: string) => {
+            const done = deferred<void>()
+            copies.push({ text, done })
+            return done.promise
+          }
+        }
+      })
+      click('.hook-toggle')
+      await until(() => !!root.querySelector('pre.hook-command'))
+      click('.hook-copy')
+      await until(() => copies.length === 1)
+      click(`.hook-target[data-host="${REMOTE}"][data-bot="CEO"]`)
+      await until(() => !!root.querySelector('.hook-remote') && !!root.querySelector('pre.hook-command'))
+      copies[0]!.done.resolve()
+      await settle()
+      await settle()
+      assert.equal(root.querySelector('.hook-copy-note'), null)
+
+      // the same holds for a shell switched while the copy runs, and the latest copy still says it worked
+      click('.hook-copy')
+      await until(() => copies.length === 2)
+      click('[data-shell="pwsh"]')
+      await until(() => root.querySelector('[data-shell="pwsh"]')!.getAttribute('aria-pressed') === 'true')
+      copies[1]!.done.resolve()
+      await settle()
+      await settle()
+      assert.equal(root.querySelector('.hook-copy-note'), null)
+      click('.hook-copy')
+      await until(() => copies.length === 3)
+      copies[2]!.done.resolve()
+      await until(() => !!root.querySelector('.hook-copy-note'))
+      assert.equal(root.querySelector('.hook-copy-note')!.getAttribute('role'), 'status')
+      assert.equal(copies[2]!.text, setupOf('CEO', true).setupCommandPwsh)
+    }
+  )
+})
