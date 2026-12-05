@@ -1376,6 +1376,13 @@ const SEARCH_DEBOUNCE_MS = 200
 const closedKey = (row: Pick<ClosedItemSummary, 'hostId' | 'bot' | 'number'>) =>
   JSON.stringify([row.hostId, row.bot, row.number])
 
+/** Whether a board may leave out a row of this host and bot that is still there: cut to fit, or not read whole. */
+const unsureOf = (board: Board, item: Pick<BotItem, 'hostId' | 'bot'>) =>
+  !!board.truncated ||
+  !board.selectedHosts.includes(item.hostId) ||
+  board.hosts.find((host) => host.id === item.hostId)?.reachable !== true ||
+  board.failures.some((f) => f.hostId === item.hostId && (f.wholeHost || f.bot === item.bot))
+
 /** Rows already loaded and newly read, once each, the latest activity first. */
 export function mergeClosed(
   known: readonly ClosedItemSummary[],
@@ -1854,8 +1861,12 @@ export function App() {
    */
   function forgetReopened(next: Board): void {
     const open = new Set(next.items.map((row) => row.key))
+    forgetClosed((key) => open.has(key))
+  }
+  /** Rows no longer closed leave every closed list, and the offsets they stood before. */
+  function forgetClosed(isGone: (key: string) => boolean): void {
     const store = closedStore.current
-    const isOpen = (row: Pick<ClosedItemSummary, 'hostId' | 'number'>) => open.has(itemKey(row.hostId, row.number))
+    const isOpen = (row: Pick<ClosedItemSummary, 'hostId' | 'number'>) => isGone(itemKey(row.hostId, row.number))
     const pool = store.pool.filter((row) => !isOpen(row))
     let changed = pool.length !== store.pool.length
     store.pool = pool
@@ -1877,7 +1888,7 @@ export function App() {
       }
     }
     for (const [needle, cursor] of Object.entries(store.searches)) {
-      const keys = cursor.keys.filter((key) => !open.has(key))
+      const keys = cursor.keys.filter((key) => !isGone(key))
       const left = cursor.keys.length - keys.length
       if (!left) continue
       changed = true
@@ -1903,7 +1914,14 @@ export function App() {
     boardNow.current = next
     // two boards in one turn draw once: the selection is compared at each, not at the render
     if (before && selectionKey(before) !== selectionKey(next)) dropClosed()
-    else forgetReopened(next)
+    else {
+      forgetReopened(next)
+      // an open row a whole board no longer holds was closed: the list read before it lacks that row
+      const closedSince = before?.items.some(
+        (row) => !unsureOf(next, row) && !next.items.some((now) => now.key === row.key)
+      )
+      if (closedSince && (closedStore.current.catalog.loaded || catalogRead.current)) void loadClosed('first')
+    }
     setBoard(next)
   }
   /** Reads the closed items only when asked: the first page or the next one. */
@@ -1979,6 +1997,17 @@ export function App() {
       const keys = [...new Set([...base.keys, ...rows.map((row) => itemKey(row.hostId, row.number))])]
       now.searches = { ...now.searches, [needle]: { ...nextCursor(base, page, counted, false), keys } }
       addRead(rows)
+      // a whole answer from the start lists every match: a row read earlier that matches and is not in it closed no more
+      if (mode === 'first' && !page.hasMore && !page.truncated) {
+        const found = new Set(page.items.map((row) => itemKey(row.hostId, row.number)))
+        const stale = new Set(
+          [...now.pool, ...now.catalog.items]
+            .filter((row) => hosts.includes(row.hostId) && closedText(row).includes(needle))
+            .map((row) => itemKey(row.hostId, row.number))
+            .filter((key) => !found.has(key))
+        )
+        if (stale.size) forgetClosed((key) => stale.has(key))
+      }
       commitClosed()
     } catch (failure) {
       if (!current()) return
@@ -2155,15 +2184,8 @@ export function App() {
     const active = new Map(board.items.filter((row) => row.status === 'needs_you').map((row) => [replyKey(row), row]))
     // A missing row is authoritative only if its host and bot were actually read, and the board was sent whole:
     // one cut to fit the bridge leaves rows out that are still there
-    const unknown = (item: Pick<BotItem, 'key' | 'hostId' | 'bot'>) => {
-      return (
-        !board.items.some((row) => row.key === item.key) &&
-        (!!board.truncated ||
-          !board.selectedHosts.includes(item.hostId) ||
-          board.hosts.find((host) => host.id === item.hostId)?.reachable !== true ||
-          board.failures.some((f) => f.hostId === item.hostId && (f.wholeHost || f.bot === item.bot)))
-      )
-    }
+    const unknown = (item: Pick<BotItem, 'key' | 'hostId' | 'bot'>) =>
+      !board.items.some((row) => row.key === item.key) && unsureOf(board, item)
     /** The row a reply key names, as far as the board can tell: [host, bot, number, question]. */
     const named = (key: string) => {
       const [hostId, bot, number] = JSON.parse(key) as [string, string, number, string | null]

@@ -2139,3 +2139,71 @@ test('a closed page that carries a host outside the selection shows only the sel
     }
   )
 })
+
+test('a closed search asked again and answered whole drops the rows it no longer finds, but not on a partial answer', async () => {
+  const reopened = closedRow({ number: 30, title: 'Release roadmap' })
+  let searched = closedPage([reopened])
+  await withPanel(
+    boardOf([mine()]),
+    { 'items.closed': (input: { query?: string }) => (input.query ? searched : closedPage([reopened])) },
+    async ({ root, window, click, sent, settle }) => {
+      const count = () => root.querySelector('.kpi[data-kpi="closedToday"] .kpi-count')!.textContent
+      const asked = async (times: number) => {
+        await until(() => sent('items.closed').length === times)
+        await settle()
+        await until(() => !root.querySelector('.search-summary .link[disabled]'))
+      }
+      click('.kpi[data-kpi="closedToday"]')
+      await until(() => count() === '1')
+      click('.kpi[data-kpi="closedToday"]')
+      typeSearch(root, window, 'release')
+      await until(() => !!root.querySelector('.search-summary .link'))
+      click('.search-summary .link')
+      await asked(2)
+      // reopened on a board cut to fit, so the board never says so: the server no longer lists it
+      searched = closedPage([], { truncated: true })
+      click('.search-summary .link')
+      await asked(3)
+      assert.ok(root.querySelector('.closed-rows')!.textContent!.includes('Release roadmap'))
+      searched = closedPage([])
+      click('.search-summary .link')
+      await until(() => !!root.querySelector('.search-empty'))
+      assert.equal(sent('items.closed').length, 4)
+      assert.ok(!root.textContent!.includes('Release roadmap'))
+      assert.equal(count(), '0')
+    }
+  )
+})
+
+test('an open row a whole board drops reads the loaded closed list again, but a cut or failed board does not', async () => {
+  const two = mine({ number: 2, title: 'Second decision', questionId: 'q2' })
+  let closedList: ClosedItemSummary[] = []
+  await withPanel(
+    boardOf([mine(), two]),
+    { 'items.closed': () => closedPage(closedList) },
+    async ({ root, click, post, settle, sent }) => {
+      const count = () => root.querySelector('.kpi[data-kpi="closedToday"] .kpi-count')!.textContent
+      click('.kpi[data-kpi="closedToday"]')
+      await until(() => sent('items.closed').length === 1 && count() === '0')
+      click('.kpi[data-kpi="closedToday"]')
+      closedList = [closedRow({ number: 2, title: 'Second decision done' })]
+      post(boardOf([mine()], { truncated: true }))
+      await settle()
+      post(boardOf([mine(), two]))
+      await settle()
+      post(boardOf([mine()], { failures: [{ hostId: 'local', bot: 'CEO', reason: 'timed out' }] }))
+      await settle()
+      post(boardOf([mine(), two]))
+      await settle()
+      assert.equal(sent('items.closed').length, 1)
+      assert.equal(count(), '0')
+      // done or canceled: a whole board no longer holds it, and the closed list is read again
+      post(boardOf([mine()]))
+      await until(() => count() === '1')
+      assert.equal(sent('items.closed').length, 2)
+      click('.kpi[data-kpi="closedToday"]')
+      await until(() => !!root.querySelector('.closed-rows'))
+      assert.ok(root.querySelector('.closed-rows')!.textContent!.includes('Second decision done'))
+    }
+  )
+})
