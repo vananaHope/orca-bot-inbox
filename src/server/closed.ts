@@ -1,5 +1,5 @@
 import { t } from '../i18n.ts'
-import { CLOSED_QUERY_BYTES, queryBytes } from '../items.ts'
+import { CLOSED_QUERY_BYTES, queryBytes, searchMatches } from '../items.ts'
 import type { ClosedItem, ClosedItemSummary, ClosedPage, ClosedQuery, HostInfo, InboxItem } from '../protocol.ts'
 import { untilAborted } from './abort.ts'
 import { bridgeClosed, RESPONSE_BYTES, measureBridgePayload } from './bridge.ts'
@@ -141,7 +141,7 @@ export function closedCatalog(
     const rows = batches.flatMap((b) => (b.membership.selected ? b.rows : []))
     const needle = query.query?.trim().toLowerCase() ?? ''
     const filtered = rows.filter((r) =>
-      [r.title, r.closeNote, r.bot, r.hostName, r.number].join(' ').toLowerCase().includes(needle)
+      searchMatches(needle, r.number, [r.title, r.closeNote, r.bot, r.hostName, r.number].join(' ').toLowerCase())
     )
     filtered.sort(
       (a, b) =>

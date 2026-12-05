@@ -1,5 +1,5 @@
 // What the panel draws, computed from the board and the person's choices, with no DOM: tested in Node.
-import { botKey, ageLabel, groupItems, isSnoozed, needsYou, whenLabel } from '../items'
+import { botKey, ageLabel, groupItems, isSnoozed, needsYou, searchMatches, whenLabel } from '../items'
 import { language, t } from '../i18n'
 
 export { isSnoozed }
@@ -193,7 +193,8 @@ export function buildView(board: Board, chosen: Choices, now = Date.now()): View
     (i) =>
       (!picked || botKey(i) === picked.key) &&
       (!status || i.status === status) &&
-      (!needle || searchText(i, names?.[i.hostId] ?? i.hostName, board, chosen.read?.[i.key]).includes(needle))
+      (!needle ||
+        searchMatches(needle, i.number, searchText(i, names?.[i.hostId] ?? i.hostName, board, chosen.read?.[i.key])))
   )
   const shown = filtered.filter((item) => !isSnoozed(item, now))
   const snoozed = filtered
@@ -581,9 +582,17 @@ export function isOlder(item: Pick<BotItem, 'lastActivityAt' | 'createdAt'>, old
   return olderDays > 0 && now - (item.lastActivityAt ?? item.createdAt) >= olderDays * 86_400_000
 }
 
-/** When a closed item was closed: its closing time, else, from an Orca that leaves it out, its last activity. */
-export const closedAtOf = (row: { closedAt?: number | null; lastActivityAt?: number }) =>
-  row.closedAt ?? row.lastActivityAt ?? 0
+/**
+ * Whether a closed item closed today, by the closing time Orca recorded. Without one it may have closed today
+ * or long before its last activity: 'unsure' when that activity is today, else not today.
+ */
+export function closedTodayOf(
+  row: { closedAt?: number | null; lastActivityAt?: number },
+  startOfToday: number
+): boolean | 'unsure' {
+  if (typeof row.closedAt === 'number') return row.closedAt >= startOfToday
+  return (row.lastActivityAt ?? 0) >= startOfToday ? 'unsure' : false
+}
 
 /** One tile at the top of the board: a count of one status, pressed to show only that status. */
 export type KpiTile = { key: ItemStatus | 'closedToday'; label: string; count: number | null; partial: boolean }
@@ -603,10 +612,8 @@ export function kpiTiles(
   const strings = t()
   // a row with no closing time may have closed today, or long before its last activity: not counted, but it
   // leaves the count short of certain
-  const closedToday = closed?.items.filter((row) => typeof row.closedAt === 'number' && row.closedAt >= startOfToday)
-  const unsure = closed?.items.some(
-    (row) => typeof row.closedAt !== 'number' && (row.lastActivityAt ?? 0) >= startOfToday
-  )
+  const closedToday = closed?.items.filter((row) => closedTodayOf(row, startOfToday) === true)
+  const unsure = closed?.items.some((row) => closedTodayOf(row, startOfToday) === 'unsure')
   const open = (key: ItemStatus, value: number | undefined): KpiTile => ({
     key,
     label: strings.status[key],
