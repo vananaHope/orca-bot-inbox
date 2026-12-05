@@ -1,5 +1,7 @@
 import { assert, test } from 'orca/testing'
 import {
+  numberQuery,
+  searchMatches,
   linkedPrs,
   ageLabel,
   whenLabel,
@@ -368,4 +370,16 @@ test('a closed row keeps when it was closed, apart from its last activity', () =
   assert.equal(row.closedAt, NOW - DAY)
   assert.equal(row.lastActivityAt, NOW)
   assert.equal('closedAt' in parseInboxItem('CEO', { ...raw, closedAt: 'x' } as never, NOW, 'local', 'SRP')!, false)
+})
+
+test('a #number search names one item number, and anything else after # is searched as text', () => {
+  assert.equal(numberQuery('#1'), 1)
+  assert.equal(numberQuery('  # 28 '), 28)
+  assert.equal(numberQuery('#007'), 7)
+  for (const text of ['#', '#abc', '# ', '1', '#1a', '##1', '#-1']) assert.equal(numberQuery(text), null)
+  assert.ok(searchMatches('#1', 1, 'ceo'))
+  assert.ok(!searchMatches('#1', 10, '10 ceo'))
+  assert.ok(searchMatches('1', 10, '10 ceo'))
+  assert.ok(searchMatches('#abc', 3, 'see #abc'))
+  assert.ok(!searchMatches('#', 3, 'no hash'))
 })
