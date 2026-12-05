@@ -2155,6 +2155,56 @@ test('the closed-today tile and the list it opens say alike whether the count is
   )
 })
 
+test('under a search, the closed-today list says it is whole by how far that search itself was read', async () => {
+  const now = Date.now()
+  const yesterday = now - 2 * 86_400_000
+  let searched = closedPage([])
+  await withPanel(
+    boardOf([mine()]),
+    {
+      'items.closed': (input: { query?: string }) =>
+        input.query
+          ? searched
+          : closedPage([
+              closedRow({ number: 9, title: 'release today', lastActivityAt: now, closedAt: now }),
+              closedRow({ number: 8, title: 'release old', lastActivityAt: yesterday, closedAt: yesterday })
+            ])
+    },
+    async ({ root, window, click, sent, settle }) => {
+      const header = () => root.querySelector('.closed-group .group-count')!.textContent
+      const search = async (typed: string, link: string, asked: number) => {
+        typeSearch(root, window, typed)
+        await new Promise((resolve) => setTimeout(resolve, 250))
+        await until(() => !!root.querySelector(link))
+        click(link)
+        await until(() => sent('items.closed').length === asked && !root.querySelector('.link[disabled]'))
+        await settle()
+      }
+      click('.kpi[data-kpi="closedToday"]')
+      await until(() => !!root.querySelector('.closed-rows'))
+      assert.equal(header(), '1')
+      // the search read only today's first page: a row of yesterday the whole list read does not make it whole
+      searched = closedPage([closedRow({ number: 9, title: 'release today', lastActivityAt: now, closedAt: now })], {
+        total: 5,
+        hasMore: true
+      })
+      await search('release', '.search-summary .link', 2)
+      assert.equal(header(), '1+')
+      // the search read up to yesterday, through a row it found that the screen does not mark: it is whole
+      searched = closedPage(
+        [
+          closedRow({ number: 9, title: 'release notes today', lastActivityAt: now, closedAt: now }),
+          closedRow({ number: 7, title: 'Release', closeNote: 'notes shipped', lastActivityAt: yesterday })
+        ],
+        { total: 5, hasMore: true }
+      )
+      await search('release notes', '.search-empty .link', 3)
+      await until(() => root.textContent!.includes('release notes today'))
+      assert.equal(header(), '1')
+    }
+  )
+})
+
 for (const language of ['ko', 'en', 'fr'] as const)
   test(`closed today lists what closed today, then what has no closing time, marked as such (${language})`, async () => {
     setLanguage(language)

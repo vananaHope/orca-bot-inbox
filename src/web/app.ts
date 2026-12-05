@@ -2499,9 +2499,11 @@ export function App() {
     : view.needle
       ? { ...closed, loaded: closed.loaded || closedRows.length > 0, hasMore: closed.loaded && closed.hasMore }
       : closed
-  // short of certain as the tile says it: not every row of today read yet, or one whose closing time is unknown
+  // short of certain as the tile says it: not every row of today read yet, or one whose closing time is unknown.
+  // How far a list was read is told by that list's own rows: the search's when one is on screen, else the whole
+  // list's, neither filtered on screen nor mixed with the other's
   const todayPartial =
-    !todayComplete(closedState, matching, startOfToday) ||
+    !todayComplete(closedState, searchHere ? searchHere.items.filter(shownClosed) : catalogRows, startOfToday) ||
     closedRows.some((row) => closedTodayOf(row, startOfToday) === 'unsure')
   const searchBusy = !!searchHere?.loading
   // the byte budget is the input's own state: nothing was asked, nothing is kept for it
