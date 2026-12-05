@@ -16,6 +16,18 @@ import type {
   PendingAction
 } from '../protocol'
 import { plainText } from '../detail'
+import { copyText } from './clipboard'
+import {
+  defaultHook,
+  hookEntries,
+  hookKey,
+  hookSummary,
+  reasonOf,
+  WebhookCard,
+  type HookEntry,
+  type HookPhase,
+  type HookSaveResult
+} from './webhook'
 import { parseInline, parseMarkdown, type Inline } from './markdown'
 import {
   askOf,
@@ -98,7 +110,12 @@ const PATHS = {
     'M6 6h.01',
     'M6 18h.01'
   ],
-  external: ['M15 3h6v6', 'M10 14 21 3', 'M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6']
+  external: ['M15 3h6v6', 'M10 14 21 3', 'M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6'],
+  webhook: [
+    'M18 16.98h-5.99c-1.1 0-1.95.94-2.48 1.9A4 4 0 0 1 2 17c.01-.7.2-1.4.57-2',
+    'm6 17 3.13-5.78c.53-.97.1-2.18-.5-3.1a4 4 0 1 1 6.89-4.06',
+    'm12 6 3.13 5.73C15.66 12.7 16.9 13 18 13a4 4 0 0 1 0 8'
+  ]
 } as const
 
 function Icon({ name, size = 14, spin = false }: { name: keyof typeof PATHS; size?: number; spin?: boolean }) {
@@ -286,6 +303,8 @@ function actionNote(state: ActionPhase | undefined, pending: PendingAction | nul
 
 const ACTION_FIELD = { comment: 'text', cancel: 'reason', done: 'note', reopen: 'note' } as const
 
+type HookSetup = { failing: boolean; onSetup: () => void }
+
 /** A key pressed while an input method (Korean, Japanese…) still composes: its Enter confirms the text, never sends. */
 const composing = (event: KeyboardEvent) => event.isComposing || event.keyCode === 229
 
@@ -299,12 +318,15 @@ function ActionBar({
   enabled,
   state,
   pending,
+  setup = null,
   onAction
 }: {
   closed: boolean
   enabled: boolean
   state: ActionPhase | undefined
   pending: PendingAction | null
+  /** The bot's webhook to set up, or to save again when its secret cannot be read: opens the card on it. */
+  setup?: HookSetup | null
   onAction: (action: PanelAction, text: string, confirmed: boolean) => void
 }) {
   const [mode, setMode] = useState<PanelAction | null>(null)
@@ -376,7 +398,20 @@ function ActionBar({
           </div>`
         : null
     }
-    ${enabled ? null : html`<p class="note muted small">${strings.needsWebhook}</p>`} ${line}
+    ${
+      !enabled
+        ? html`<div class="hook-hint">
+            <p class="note muted small">${strings.needsWebhook}</p>
+            ${setup ? html`<button class="link hook-open" onClick=${setup.onSetup}>${t().panel.hook.setUp}</button>` : null}
+          </div>`
+        : setup?.failing
+          ? html`<div class="hook-hint">
+              <p class="note warn small">${t().panel.hook.secretNote}</p>
+              <button class="link hook-open" onClick=${setup.onSetup}>${t().panel.hook.fix}</button>
+            </div>`
+          : null
+    }
+    ${line}
   </div>`
 }
 
@@ -612,28 +647,6 @@ function waitLine(item: BotItem): string {
 }
 
 const dayLabel = (at: number) => t().dayLabel(at)
-
-async function copyAnswer(text: string): Promise<boolean> {
-  try {
-    await window.navigator.clipboard.writeText(text)
-    return true
-  } catch {
-    const field = document.createElement('textarea')
-    const active = document.activeElement as HTMLElement | null
-    try {
-      field.value = text
-      field.style.cssText = 'position:fixed;left:-9999px'
-      document.body.appendChild(field)
-      field.select()
-      return document.execCommand('copy')
-    } catch {
-      return false
-    } finally {
-      field.remove()
-      active?.focus()
-    }
-  }
-}
 
 type Draft = { picked: Record<number, string>; typed: Record<number, string> }
 const emptyDraft: Draft = { picked: {}, typed: {} }
@@ -1465,11 +1478,13 @@ function ClosedSection({
   picked,
   acts,
   board,
+  hookOf,
   onToggle,
   onLoad,
   onPick,
   onAction
 }: {
+  hookOf: (row: ClosedItemSummary) => { configured: boolean; setup: HookSetup | null }
   state: ClosedState
   rows: ClosedItemSummary[]
   open: boolean
@@ -1549,9 +1564,10 @@ function ClosedSection({
                               ? html`<div class="detail">
                                   <${ActionBar}
                                     closed=${true}
-                                    enabled=${!!row.webhookConfigured}
+                                    enabled=${hookOf(row).configured}
                                     state=${acts[key]}
                                     pending=${pendingOf(board, { hostId: row.hostId, bot: row.bot, number: row.number })}
+                                    setup=${hookOf(row).setup}
                                     onAction=${(action: PanelAction, text: string, confirmed: boolean) =>
                                       onAction(row, action, text, confirmed)}
                                   />
@@ -1643,8 +1659,11 @@ export function App() {
   async function refresh(attempt = 0, force = false): Promise<void> {
     setLoading(true)
     let retrying = false
+    // the hosts asked for when the read left: one changed since, or a change still under way, brings its own board
+    const hostsAt = hostRequest.current
     try {
       const next = await orca.plugin.request('board.load', force ? { refresh: true } : undefined, { timeoutMs: 45_000 })
+      if (hostsAt !== hostRequest.current || wanted.current !== null) return
       const key = latest.current.expanded
       const current = next.items.find((item) => item.key === key)
       detailReads.current.clear()
@@ -2136,7 +2155,7 @@ export function App() {
     // several chats can open at once: one that succeeds says nothing about another row's failure
     const clearOwnNote = () => setOpenNote((note) => (note?.key === replyKey(item) ? null : note))
     clearOwnNote()
-    const copied = copy === undefined ? undefined : await copyAnswer(copy)
+    const copied = copy === undefined ? undefined : await copyText(copy)
     const prefix = copied === undefined ? '' : copied ? t().panel.copied : t().panel.copyFailed
     try {
       const answer = await orca.plugin.request('chat.open', { hostId: item.hostId, chatId: item.chatId, bot: item.bot })
@@ -2196,6 +2215,106 @@ export function App() {
       // the worker may have kept this selection or an earlier one: show what it really reads
       void refresh(FIRST_READ_RETRIES)
     }
+  }
+
+  // the webhook card: folded unless asked for, and kept open across refreshes until it saves or is closed
+  const [hookOpen, setHookOpen] = useState(false)
+  const [hookTarget, setHookTarget] = useState<string | null>(null)
+  const [hookGone, setHookGone] = useState(false)
+  const [hookUnconfirmed, setHookUnconfirmed] = useState<string | null>(null)
+  const hooks = useMemo(() => (board ? hookEntries(board) : []), [board])
+  const hookNow = useRef({ open: hookOpen, target: hookTarget })
+  hookNow.current = { open: hookOpen, target: hookTarget }
+  // each opening and closing of the card starts a session: a save begun in an earlier one never folds a later one
+  const hookSession = useRef(0)
+  // one save per bot at a time, held here rather than in the card: closing and opening it again sends nothing twice
+  const [hookSaving, setHookSaving] = useState<Record<string, HookPhase>>({})
+  const hookSavingNow = useRef<Record<string, HookPhase>>({})
+  function lockHook(key: string, phase: HookPhase | null): void {
+    if (phase) hookSavingNow.current[key] = phase
+    else delete hookSavingNow.current[key]
+    setHookSaving({ ...hookSavingNow.current })
+  }
+  function openHook(target?: { hostId: string; bot: string }): void {
+    hookSession.current++
+    setHookTarget(defaultHook(hooks, target ? hookKey(target) : hookTarget))
+    setHookGone(false)
+    setHookUnconfirmed(null)
+    setHookOpen(true)
+    setTimeout(() => document.querySelector('.hook-card')?.scrollIntoView?.({ block: 'nearest' }), 0)
+  }
+  function closeHook(): void {
+    hookSession.current++
+    setHookOpen(false)
+    setHookGone(false)
+    setHookUnconfirmed(null)
+  }
+  function pickHook(key: string): void {
+    setHookTarget(key)
+    setHookGone(false)
+    setHookUnconfirmed(null)
+  }
+  async function saveHook(entry: HookEntry, url: string): Promise<HookSaveResult> {
+    if (hookSavingNow.current[entry.key]) return 'busy'
+    const removed = url === ''
+    const strings = t().panel.hook
+    lockHook(entry.key, removed ? 'removing' : 'saving')
+    setHookUnconfirmed(null)
+    const session = hookSession.current
+    // the hosts on screen when the save left: a board answered for them must not bring back a host since unselected
+    const hostsAt = hostRequest.current
+    const selectionAt = boardNow.current ? selectionKey(boardNow.current) : null
+    try {
+      const next = await orca.plugin.request(
+        'webhook.save',
+        { hostId: entry.hostId, bot: entry.bot, url },
+        { timeoutMs: 45_000 }
+      )
+      const moved =
+        hostsAt !== hostRequest.current || (boardNow.current ? selectionKey(boardNow.current) : null) !== selectionAt
+      if (!moved) {
+        acceptBoard(next)
+        setError(null)
+      } else if (wanted.current === null) void refresh(FIRST_READ_RETRIES)
+      // success is said only once the returned board shows it: the bot's entry readable and connected, or gone.
+      // Otherwise the card stays on the bot and says what could not be confirmed
+      const after = next.webhooks?.find((one) => one.hostId === entry.hostId && one.bot === entry.bot)
+      if (!removed && !next.webhookIndexError && after?.secretError) return 'saved'
+      const confirmed =
+        !next.webhookIndexError && (removed ? !after?.configured : after?.configured === true && !after.secretError)
+      if (!confirmed) {
+        if (session === hookSession.current)
+          setHookUnconfirmed(removed ? strings.unconfirmedRemove : strings.unconfirmed)
+        return 'saved'
+      }
+      say(removed ? strings.removed(entry.label) : strings.saved(entry.label))
+      if (session === hookSession.current && hookNow.current.target === entry.key) closeHook()
+      return 'saved'
+    } catch (failure) {
+      return { error: (removed ? strings.removeFailed : strings.saveFailed)(reasonOf(failure)) }
+    } finally {
+      lockHook(entry.key, null)
+    }
+  }
+  // the bot being set up left the board (its host unselected, its bot gone): nothing typed for it stays
+  useEffect(() => {
+    // a board whose webhook settings could not be read lists no bot at all: none of them left, so none is forgotten
+    if (!hookTarget || board?.webhookIndexError || hooks.some((entry) => entry.key === hookTarget)) return
+    setHookTarget(null)
+    setHookGone(hookNow.current.open)
+  }, [hooks, hookTarget])
+  /**
+   * An item's bot as the latest board's webhooks tell it, ahead of what the row was read with: a closed row read
+   * before a save or a removal acts, or offers the card, as the bot stands now.
+   */
+  function hookOf(target: { hostId: string; bot: string; webhookConfigured?: boolean }): {
+    configured: boolean
+    setup: HookSetup | null
+  } {
+    const entry = hooks.find((one) => one.hostId === target.hostId && one.bot === target.bot)
+    const configured = entry ? entry.configured : !!target.webhookConfigured
+    if (!entry || (configured && !entry.secretError)) return { configured, setup: null }
+    return { configured, setup: { failing: configured && entry.secretError, onSetup: () => openHook(entry) } }
   }
 
   async function snooze(item: BotItem, until: number | null): Promise<void> {
@@ -2523,6 +2642,24 @@ export function App() {
     setClosedToday(false)
     setStatusFilter(statusFilter === key ? null : key)
   }
+  const hookCount = hookSummary(hooks)
+  const hookLabel = strings.hook.toggle(hookCount.connected, hookCount.total, hookCount.failing)
+  const hookButton = html`<button
+    class="icon-button hook-toggle"
+    aria-label=${hookLabel}
+    title=${hookLabel}
+    aria-expanded=${hookOpen}
+    onClick=${() => (hookOpen ? closeHook() : openHook())}
+  >
+    <${Icon} name="webhook" />
+    ${
+      hookCount.failing
+        ? html`<span class="hook-flag danger" aria-hidden="true">!</span>`
+        : hookCount.connected
+          ? html`<span class="hook-flag" aria-hidden="true">${hookCount.connected}</span>`
+          : null
+    }
+  </button>`
   return html`<main>
     <div class="header">
       <div style="flex:1;min-width:0">
@@ -2533,6 +2670,7 @@ export function App() {
           ${fresh.length ? html`<strong class="fresh-count">${strings.unread(fresh.length)}</strong>${view.since ? ' · ' : ''}` : null}${view.since ? (fresh.length ? view.since.charAt(0).toLowerCase() + view.since.slice(1) : view.since) : fresh.length ? null : strings.carryOn}
         </p>
       </div>
+      ${hookButton}
       <button
         class="icon-button"
         aria-label=${strings.keysTitle}
@@ -2562,6 +2700,20 @@ export function App() {
             <dt><kbd>?</kbd></dt>
             <dd>${strings.keys.help}</dd>
           </dl>`
+        : null
+    }
+    ${
+      hookOpen
+        ? html`<${WebhookCard}
+            entries=${hooks}
+            target=${hookTarget}
+            gone=${hookGone}
+            unconfirmed=${hookUnconfirmed}
+            onTarget=${pickHook}
+            onClose=${closeHook}
+            saving=${hookSaving}
+            onSave=${saveHook}
+          />`
         : null
     }
     <p class="announce" role="status" aria-live="polite">${announce ?? ''}</p>
@@ -2681,9 +2833,10 @@ export function App() {
                         html`<${ActionBar}
                           key=${item.key}
                           closed=${false}
-                          enabled=${!!item.webhookConfigured}
+                          enabled=${hookOf(item).configured}
                           state=${acts[item.key]}
                           pending=${pendingOf(board, item)}
+                          setup=${hookOf(item).setup}
                           onAction=${(action: PanelAction, text: string, confirmed: boolean) => void runAction(item, action, text, confirmed)}
                         />`
                     }}
@@ -2703,6 +2856,7 @@ export function App() {
       picked=${closedPicked}
       acts=${acts}
       board=${board}
+      hookOf=${hookOf}
       onToggle=${() => {
         if (closedToday) setClosedToday(false)
         setClosedOpen(!(closedOpen || closedToday))
