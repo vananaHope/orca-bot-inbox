@@ -2083,6 +2083,78 @@ test('a board cut to fit that drops a long question id keeps an unknown outcome 
   )
 })
 
+test('a one-gesture answer waiting to leave is called off once a cut board drops its question id, never sent unseen', async () => {
+  const of = mine({ version: 1, questionId: 'q'.repeat(1025) })
+  const other = mine({ number: 2, version: 1, questionId: 'q2', title: 'Second decision' })
+  const local = boardOf([of, other])
+  const cut = bridgeBoard(local, measureBridgePayload(local).bytes - 500)
+  assert.equal(cut.items.find((row) => row.number === 1)?.questionId, null)
+  await withPanel(local, { 'item.answer': () => ({ sent: true }) }, async ({ root, click, post, settle, sent }) => {
+    click(`#item-${of.key} .quickbar .send`)
+    await until(() => !!root.querySelector(`#item-${of.key} .quickbar .undo`))
+    post(cut)
+    await settle()
+    // no Undo left to press: the answer goes no further, and the panel says so
+    assert.equal(root.querySelector(`#item-${of.key} .quickbar .undo`), null)
+    assert.equal(root.querySelector('.announce')!.textContent, t().panel.quickCanceled)
+    await new Promise((resolve) => setTimeout(resolve, 4_300))
+    await settle()
+    assert.equal(sent('item.answer').length, 0)
+  })
+})
+
+test('of a search and the whole list, the later read of a closed row is the one shown', async () => {
+  let searched = closedRow({ number: 5, title: 'alpha old', version: 1 })
+  await withPanel(
+    boardOf([mine()]),
+    {
+      'items.closed': (input: { query?: string }) =>
+        closedPage([input.query ? searched : closedRow({ number: 5, title: 'alpha new', version: 2 })])
+    },
+    async ({ root, window, click, sent }) => {
+      const shown = () => root.querySelector('.closed-rows')?.textContent ?? ''
+      typeSearch(root, window, 'alpha')
+      await until(() => !!root.querySelector('.search-empty .link'))
+      click('.search-empty .link')
+      await until(() => shown().includes('alpha old'))
+      // the tile reads the whole list after the search: its row stands, not the search's earlier one
+      click('.kpi[data-kpi="closedToday"]')
+      await until(() => sent('items.closed').length === 2 && !root.querySelector('.closed-body [role="status"]'))
+      await until(() => shown().includes('alpha new'))
+      assert.ok(!shown().includes('alpha old'))
+      // and the search read after it stands in turn
+      searched = closedRow({ number: 5, title: 'alpha newest', version: 3 })
+      click('.search-summary .link')
+      await until(() => shown().includes('alpha newest'))
+      assert.equal(root.querySelectorAll('.closed-rows > li').length, 1)
+    }
+  )
+})
+
+test('the closed-today tile and the list it opens say alike whether the count is whole', async () => {
+  const now = Date.now()
+  await withPanel(
+    boardOf([mine()]),
+    {
+      'items.closed': () =>
+        closedPage(
+          [
+            closedRow({ number: 9, title: 'Closed today', lastActivityAt: now, closedAt: now }),
+            closedRow({ number: 8, title: 'Closed before', lastActivityAt: now - 2 * 86_400_000 })
+          ],
+          { total: 5, hasMore: true }
+        )
+    },
+    async ({ root, click }) => {
+      click('.kpi[data-kpi="closedToday"]')
+      await until(() => !!root.querySelector('.closed-rows'))
+      // a row from before today was read: today's are all there, though the list goes on
+      assert.equal(root.querySelector('.kpi[data-kpi="closedToday"] .kpi-count')!.textContent, '1')
+      assert.equal(root.querySelector('.closed-group .group-count')!.textContent, '1')
+    }
+  )
+})
+
 for (const language of ['ko', 'en', 'fr'] as const)
   test(`closed today lists what closed today, then what has no closing time, marked as such (${language})`, async () => {
     setLanguage(language)

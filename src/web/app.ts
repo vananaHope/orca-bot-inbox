@@ -1345,7 +1345,8 @@ type ClosedCursor = {
   truncated: boolean
   error: string | null
 }
-type ClosedState = ClosedCursor & { items: ClosedItemSummary[] }
+/** The rows read so far, and when each was last read, by item: of two lists, the later read of a row is shown. */
+type ClosedState = ClosedCursor & { items: ClosedItemSummary[]; readAt: Record<string, number> }
 type ClosedStore = {
   /** The whole list, page by page: what the closed-today tile counts. */
   catalog: ClosedState
@@ -1358,6 +1359,7 @@ const NO_CLOSED: ClosedState = {
   loaded: false,
   loading: false,
   items: [],
+  readAt: {},
   paged: 0,
   total: 0,
   hasMore: false,
@@ -1379,17 +1381,29 @@ const unsureOf = (board: Board, item: Pick<BotItem, 'hostId' | 'bot'>) =>
   board.hosts.find((host) => host.id === item.hostId)?.reachable !== true ||
   board.failures.some((f) => f.hostId === item.hostId && (f.wholeHost || f.bot === item.bot))
 
+/**
+ * Whether the closed rows read so far hold every one closed today: rows come latest activity first, and an item
+ * closes no later than its last activity, so one from before today means today's are all read. The tile and
+ * the list it opens both say so with this.
+ */
+const todayComplete = (
+  list: Pick<ClosedCursor, 'truncated' | 'hasMore'>,
+  rows: readonly ClosedItemSummary[],
+  startOfToday: number
+) => !list.truncated && (!list.hasMore || rows.some((row) => (row.lastActivityAt ?? 0) < startOfToday))
+
 /** Whether a board cut to fit left out the question id of a row that asks one: then no question is known there. */
 const questionCut = (board: Pick<Board, 'truncated'>, row: BotItem) =>
   !!board.truncated && row.status === 'needs_you' && row.questionId === null
 
-/** Rows already loaded and newly read, once each, the latest activity first. */
+/** Rows already loaded and newly read, once each, the latest activity first; `newer` keeps a known row instead. */
 export function mergeClosed(
   known: readonly ClosedItemSummary[],
-  read: readonly ClosedItemSummary[]
+  read: readonly ClosedItemSummary[],
+  newer: (key: string) => boolean = () => true
 ): ClosedItemSummary[] {
   const rows = new Map(known.map((row) => [closedKey(row), row]))
-  for (const row of read) rows.set(closedKey(row), row)
+  for (const row of read) if (!rows.has(closedKey(row)) || newer(closedKey(row))) rows.set(closedKey(row), row)
   return [...rows.values()].sort(
     (a, b) =>
       (b.lastActivityAt ?? 0) - (a.lastActivityAt ?? 0) ||
@@ -1446,6 +1460,7 @@ function ClosedSection({
   rows,
   open,
   today,
+  partial,
   needle,
   picked,
   acts,
@@ -1459,6 +1474,8 @@ function ClosedSection({
   rows: ClosedItemSummary[]
   open: boolean
   today: boolean
+  /** Whether the count is short of certain: more to read, or rows not counted. */
+  partial: boolean
   needle: string
   picked: string | null
   acts: Record<string, ActionPhase>
@@ -1471,16 +1488,14 @@ function ClosedSection({
   const strings = t().panel
   const now = Date.now()
   const label = today ? strings.closedToday : strings.closedSection
-  // closed today counts what has a closing time today, as the tile does; the others only make it short of certain
+  // closed today counts what has a closing time today, as the tile does
   const unsure = today ? rows.filter((row) => typeof row.closedAt !== 'number').length : 0
   return html`<section class="group closed-group">
     <button class="group-head" aria-expanded=${open} onClick=${onToggle}>
       <span class="chevron"><${Icon} name="chevron" size=${12} /></span>
       <${Icon} name="check" size=${13} />
       <span class="group-label">${label}</span>
-      <span class="group-count tabular"
-        >${state.loaded ? `${rows.length - unsure}${unsure || state.hasMore || state.truncated ? '+' : ''}` : ''}</span
-      >
+      <span class="group-count tabular">${state.loaded ? `${rows.length - unsure}${partial ? '+' : ''}` : ''}</span>
     </button>
     ${
       open
@@ -1855,11 +1870,19 @@ export function App() {
     const reopened = page.items.filter((row) => open.has(itemKey(row.hostId, row.number))).length
     return { rows, counted: page.items.length - reopened }
   }
+  // every page that lands takes the next mark: what tells which of two lists read a row last
+  const landed = useRef(0)
   function nextState(base: ClosedState, page: ClosedPage, rows: ClosedItemSummary[], counted: number): ClosedState {
     const merged = mergeClosed(base.items, rows)
+    const items = merged.slice(0, MAX_CLOSED)
+    const at = ++landed.current
+    const fresh = new Set(rows.map(closedKey))
     return {
       ...base,
-      items: merged.slice(0, MAX_CLOSED),
+      items,
+      readAt: Object.fromEntries(
+        items.map((row) => [closedKey(row), fresh.has(closedKey(row)) ? at : (base.readAt[closedKey(row)] ?? 0)])
+      ),
       loaded: true,
       loading: false,
       paged: base.paged + counted,
@@ -2195,7 +2218,6 @@ export function App() {
     if (!board) return
     const active = new Map(board.items.filter((row) => row.status === 'needs_you').map((row) => [replyKey(row), row]))
     // A missing row is authoritative only if its host and bot were actually read, and the board was sent whole:
-    // one cut to fit the bridge leaves rows out that are still there
     // one cut to fit leaves rows out that are still there, and a row it kept may have lost its question id: that
     // row cannot say its question changed
     const unknown = (item: Pick<BotItem, 'key' | 'hostId' | 'bot'>) => {
@@ -2208,7 +2230,10 @@ export function App() {
       return { key: itemKey(hostId, number), hostId, bot }
     }
     for (const [key, pending] of Object.entries(timers.current)) {
-      if (active.has(key) || unknown(pending.item)) continue
+      // an answer still waiting to leave goes only while its row can be shown with it, Undo included: a row
+      // that lost its question id no longer can, so the answer is called off rather than sent unseen
+      if (active.has(key) || (!board.items.some((row) => row.key === pending.item.key) && unknown(pending.item)))
+        continue
       clearTimeout(pending.timer)
       delete timers.current[key]
       say(t().panel.quickCanceled)
@@ -2439,20 +2464,22 @@ export function App() {
     closed.loaded
       ? {
           items: catalogRows,
-          // closed rows come latest activity first, and an item closes no later than its last activity:
-          // one from before today means today's are all read
-          complete:
-            !closed.truncated &&
-            (!closed.hasMore || catalogRows.some((row) => (row.lastActivityAt ?? 0) < startOfToday))
+          complete: todayComplete(closed, catalogRows, startOfToday)
         }
       : null,
     Date.now()
   )
   // a search shows the rows its own answer lists, with those of the whole list read so far that it matches
   const searchHere = view.needle && search?.needle === view.needle ? search : null
-  const matching = (searchHere ? mergeClosed(catalogRows, searchHere.items.filter(shownClosed)) : catalogRows).filter(
-    (row) => !view.needle || closedMatches(row, view.needle)
-  )
+  const matching = (
+    searchHere
+      ? mergeClosed(
+          catalogRows,
+          searchHere.items.filter(shownClosed),
+          (key) => (searchHere.readAt[key] ?? 0) > (closed.readAt[key] ?? 0)
+        )
+      : catalogRows
+  ).filter((row) => !view.needle || closedMatches(row, view.needle))
   // closed today as the tile counts it: a recorded closing time today, then the rows whose closing time is not
   // known but that were last touched today, marked as such
   const closedRows = closedToday
@@ -2472,6 +2499,10 @@ export function App() {
     : view.needle
       ? { ...closed, loaded: closed.loaded || closedRows.length > 0, hasMore: closed.loaded && closed.hasMore }
       : closed
+  // short of certain as the tile says it: not every row of today read yet, or one whose closing time is unknown
+  const todayPartial =
+    !todayComplete(closedState, matching, startOfToday) ||
+    closedRows.some((row) => closedTodayOf(row, startOfToday) === 'unsure')
   const searchBusy = !!searchHere?.loading
   // the byte budget is the input's own state: nothing was asked, nothing is kept for it
   const searchError =
@@ -2665,6 +2696,7 @@ export function App() {
       rows=${closedRows}
       open=${closedOpen || closedToday || (!!view.needle && closedRows.length > 0)}
       today=${closedToday}
+      partial=${closedToday ? todayPartial : closedState.hasMore || closedState.truncated}
       needle=${view.needle}
       picked=${closedPicked}
       acts=${acts}

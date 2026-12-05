@@ -376,6 +376,13 @@ test('a #number search names one item number, and anything else after # is searc
   assert.equal(numberQuery('#1'), 1)
   assert.equal(numberQuery('  # 28 '), 28)
   assert.equal(numberQuery('#007'), 7)
+  // any safe integer names an item, however long; zero and numbers past the safe integers are searched as text
+  assert.equal(numberQuery('#1000000000000000'), 1_000_000_000_000_000)
+  assert.equal(numberQuery(`#${Number.MAX_SAFE_INTEGER}`), Number.MAX_SAFE_INTEGER)
+  assert.equal(numberQuery(`#${Number.MAX_SAFE_INTEGER + 1}`), null)
+  assert.equal(numberQuery('#0'), null)
+  assert.ok(searchMatches('#1000000000000000', 1_000_000_000_000_000, 'ceo'))
+  assert.ok(searchMatches('#0', 3, 'see #0'))
   for (const text of ['#', '#abc', '# ', '1', '#1a', '##1', '#-1']) assert.equal(numberQuery(text), null)
   assert.ok(searchMatches('#1', 1, 'ceo'))
   assert.ok(!searchMatches('#1', 10, '10 ceo'))

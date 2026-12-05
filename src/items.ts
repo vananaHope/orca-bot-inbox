@@ -195,8 +195,10 @@ export const CLOSED_QUERY_BYTES = 512
 export const queryBytes = (query: string) => new TextEncoder().encode(query).length
 /** `#28` or `# 28` names an item by its number, as its row shows it; anything else is searched as text. */
 export function numberQuery(needle: string): number | null {
-  const match = /^#\s*(\d{1,15})$/.exec(needle.trim())
-  return match ? Number(match[1]) : null
+  const match = /^#\s*(\d+)$/.exec(needle.trim())
+  const number = match ? Number(match[1]) : NaN
+  // item numbers start at one; a number past the safe integers names none exactly
+  return Number.isSafeInteger(number) && number > 0 ? number : null
 }
 /** What the panel and the worker both match: the item numbered so for `#n`, else the needle anywhere in its text. */
 export const searchMatches = (needle: string, number: number, text: string) => {
