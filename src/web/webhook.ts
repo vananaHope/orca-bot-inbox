@@ -85,6 +85,7 @@ export function WebhookCard({
   entries,
   target,
   gone,
+  unconfirmed = null,
   onTarget,
   onClose,
   saving,
@@ -94,6 +95,8 @@ export function WebhookCard({
   target: string | null
   /** The bot being set up left the board: what was typed for it went with it. */
   gone: boolean
+  /** A save or removal the worker took but whose returned board could not confirm it: said until the next step. */
+  unconfirmed?: string | null
   onTarget: (key: string) => void
   onClose: () => void
   /** Saves under way per bot, kept by the panel: a card closed and opened again still sees them. */
@@ -181,9 +184,12 @@ export function WebhookCard({
                 </li>`
             )}
           </ul>`
-        : html`<p class="note muted hook-none">${strings.none}</p>`
+        : unconfirmed
+          ? null
+          : html`<p class="note muted hook-none">${strings.none}</p>`
     }
     ${gone ? html`<p class="note warn hook-gone" role="status">${strings.gone}</p>` : null}
+    ${unconfirmed ? html`<p class="note error hook-unconfirmed" role="alert">${unconfirmed}</p>` : null}
     ${
       !entry
         ? entries.length && !gone

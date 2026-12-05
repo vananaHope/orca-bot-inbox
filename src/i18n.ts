@@ -389,6 +389,10 @@ const en = {
       removing: 'Removing…',
       cancel: 'Keep',
       saveFailed: (reason: string) => `Not saved: ${reason}`,
+      unconfirmed:
+        'Sent, but the connection could not be confirmed: the webhook settings could not be read back. Refresh to check, or save the URL again.',
+      unconfirmedRemove:
+        'Sent, but the removal could not be confirmed: the webhook settings could not be read back. Refresh to check.',
       removeFailed: (reason: string) => `Not removed: ${reason}`,
       saved: (bot: string) => `Webhook of ${bot} connected. Its actions work from the panel now.`,
       removed: (bot: string) => `Webhook of ${bot} removed.`,
@@ -755,6 +759,10 @@ const fr: Strings = {
       removing: 'Suppression…',
       cancel: 'Conserver',
       saveFailed: (reason) => `Non enregistré : ${reason}`,
+      unconfirmed:
+        'Envoyé, mais la connexion n’a pas pu être confirmée : les réglages webhook n’ont pas pu être relus. Actualisez pour vérifier, ou enregistrez l’URL de nouveau.',
+      unconfirmedRemove:
+        'Envoyé, mais la suppression n’a pas pu être confirmée : les réglages webhook n’ont pas pu être relus. Actualisez pour vérifier.',
       removeFailed: (reason) => `Non supprimé : ${reason}`,
       saved: (bot) => `Webhook de ${bot} connecté. Ses actions fonctionnent désormais depuis le panneau.`,
       removed: (bot) => `Webhook de ${bot} supprimé.`,
@@ -1092,6 +1100,10 @@ const ko: Strings = {
       removing: '제거하는 중…',
       cancel: '유지',
       saveFailed: (reason) => `저장하지 못했습니다: ${reason}`,
+      unconfirmed:
+        '요청은 보냈지만 Webhook 설정을 다시 읽지 못해 연결을 확인할 수 없습니다. 새로고침해 확인하거나 URL을 다시 저장하세요.',
+      unconfirmedRemove:
+        '요청은 보냈지만 Webhook 설정을 다시 읽지 못해 제거를 확인할 수 없습니다. 새로고침해 확인하세요.',
       removeFailed: (reason) => `제거하지 못했습니다: ${reason}`,
       saved: (bot) => `${bot}의 Webhook을 연결했습니다. 이제 패널에서 액션을 실행할 수 있습니다.`,
       removed: (bot) => `${bot}의 Webhook을 제거했습니다.`,

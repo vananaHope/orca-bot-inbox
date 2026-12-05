@@ -2221,6 +2221,7 @@ export function App() {
   const [hookOpen, setHookOpen] = useState(false)
   const [hookTarget, setHookTarget] = useState<string | null>(null)
   const [hookGone, setHookGone] = useState(false)
+  const [hookUnconfirmed, setHookUnconfirmed] = useState<string | null>(null)
   const hooks = useMemo(() => (board ? hookEntries(board) : []), [board])
   const hookNow = useRef({ open: hookOpen, target: hookTarget })
   hookNow.current = { open: hookOpen, target: hookTarget }
@@ -2238,6 +2239,7 @@ export function App() {
     hookSession.current++
     setHookTarget(defaultHook(hooks, target ? hookKey(target) : hookTarget))
     setHookGone(false)
+    setHookUnconfirmed(null)
     setHookOpen(true)
     setTimeout(() => document.querySelector('.hook-card')?.scrollIntoView?.({ block: 'nearest' }), 0)
   }
@@ -2245,16 +2247,19 @@ export function App() {
     hookSession.current++
     setHookOpen(false)
     setHookGone(false)
+    setHookUnconfirmed(null)
   }
   function pickHook(key: string): void {
     setHookTarget(key)
     setHookGone(false)
+    setHookUnconfirmed(null)
   }
   async function saveHook(entry: HookEntry, url: string): Promise<HookSaveResult> {
     if (hookSavingNow.current[entry.key]) return 'busy'
     const removed = url === ''
     const strings = t().panel.hook
     lockHook(entry.key, removed ? 'removing' : 'saving')
+    setHookUnconfirmed(null)
     const session = hookSession.current
     // the hosts on screen when the save left: a board answered for them must not bring back a host since unselected
     const hostsAt = hostRequest.current
@@ -2271,9 +2276,17 @@ export function App() {
         acceptBoard(next)
         setError(null)
       } else if (wanted.current === null) void refresh(FIRST_READ_RETRIES)
-      // saved but not readable back: no success said, and the card stays on the bot, which says its secret cannot be read
-      const unreadable = !removed && !!hookEntries(next).find((one) => one.key === entry.key)?.secretError
-      if (unreadable) return 'saved'
+      // success is said only once the returned board shows it: the bot's entry readable and connected, or gone.
+      // Otherwise the card stays on the bot and says what could not be confirmed
+      const after = next.webhooks?.find((one) => one.hostId === entry.hostId && one.bot === entry.bot)
+      if (!removed && !next.webhookIndexError && after?.secretError) return 'saved'
+      const confirmed =
+        !next.webhookIndexError && (removed ? !after?.configured : after?.configured === true && !after.secretError)
+      if (!confirmed) {
+        if (session === hookSession.current)
+          setHookUnconfirmed(removed ? strings.unconfirmedRemove : strings.unconfirmed)
+        return 'saved'
+      }
       say(removed ? strings.removed(entry.label) : strings.saved(entry.label))
       if (session === hookSession.current && hookNow.current.target === entry.key) closeHook()
       return 'saved'
@@ -2285,7 +2298,8 @@ export function App() {
   }
   // the bot being set up left the board (its host unselected, its bot gone): nothing typed for it stays
   useEffect(() => {
-    if (!hookTarget || hooks.some((entry) => entry.key === hookTarget)) return
+    // a board whose webhook settings could not be read lists no bot at all: none of them left, so none is forgotten
+    if (!hookTarget || board?.webhookIndexError || hooks.some((entry) => entry.key === hookTarget)) return
     setHookTarget(null)
     setHookGone(hookNow.current.open)
   }, [hooks, hookTarget])
@@ -2694,6 +2708,7 @@ export function App() {
             entries=${hooks}
             target=${hookTarget}
             gone=${hookGone}
+            unconfirmed=${hookUnconfirmed}
             onTarget=${pickHook}
             onClose=${closeHook}
             saving=${hookSaving}

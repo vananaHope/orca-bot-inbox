@@ -3372,3 +3372,111 @@ test('a save whose secret cannot be read back says no success, only the error th
     }
   )
 })
+
+test('a save whose webhook settings cannot be read back says no success, keeps the card and says why', async () => {
+  setLanguage('en')
+  const webhooks = [hookOf({ hostId: 'local', bot: 'CEO' })]
+  const secret = 'https://hooks.example/index-unreadable-secret'
+  await withPanel(
+    boardOf([mine()], { webhooks }),
+    {
+      'webhook.setupCommand': ({ bot }: Hook) => setupOf(bot),
+      // the worker wrote the secret, then could not read its index back
+      'webhook.save': () => boardOf([mine()], { webhooks: [], webhookIndexError: true })
+    },
+    async ({ root, window, click, settle, sent }) => {
+      click('.hook-toggle')
+      await until(() => !!hookUrl(root))
+      typeInto(window, hookUrl(root)!, secret)
+      await until(() => !root.querySelector<HTMLButtonElement>('.hook-save')!.disabled)
+      click('.hook-save')
+      await until(() => !!root.querySelector('.hook-unconfirmed'))
+      await settle()
+      assert.ok(root.querySelector('.hook-card'))
+      assert.equal(root.querySelector('.hook-unconfirmed')!.textContent, t().panel.hook.unconfirmed)
+      assert.equal(root.querySelector('.hook-unconfirmed')!.getAttribute('role'), 'alert')
+      assert.equal(root.querySelector('.announce')!.textContent, '')
+      assert.ok(!root.textContent!.includes(t().panel.hook.saved('CEO')))
+      // the bot is not said to be gone, nor the hosts to have no bot: the settings could not be read
+      assert.equal(root.querySelector('.hook-gone'), null)
+      assert.equal(root.querySelector('.hook-none'), null)
+      assert.ok(root.textContent!.includes(t().webhook.read))
+      assert.ok(!window.document.documentElement.outerHTML.includes('index-unreadable-secret'))
+      assert.equal(sent('webhook.save').length, 1)
+    }
+  )
+})
+
+test('a save the returned board does not show connected, missing or not configured, is never announced', async () => {
+  setLanguage('fr')
+  const webhooks = [hookOf({ hostId: 'local', bot: 'CEO' }), hookOf({ hostId: 'local', bot: 'Ops' })]
+  const hosts = [{ ...localHost, readBots: ['CEO', 'Ops'] }, remoteHost]
+  let answer = boardOf([mine()], { hosts, webhooks: [webhooks[1]!] })
+  await withPanel(
+    boardOf([mine()], { hosts, webhooks }),
+    { 'webhook.setupCommand': ({ bot }: Hook) => setupOf(bot), 'webhook.save': () => answer },
+    async ({ root, window, click, settle }) => {
+      click('.hook-toggle')
+      await until(() => !!hookUrl(root))
+      assert.equal(hookTarget(root, 'local', 'CEO').getAttribute('aria-pressed'), 'true')
+      // the saved bot is missing from the answer
+      typeInto(window, hookUrl(root)!, 'https://hooks.example/missing')
+      await until(() => !root.querySelector<HTMLButtonElement>('.hook-save')!.disabled)
+      click('.hook-save')
+      await until(() => !!root.querySelector('.hook-unconfirmed'))
+      await settle()
+      assert.ok(root.querySelector('.hook-card'))
+      assert.equal(root.querySelector('.hook-unconfirmed')!.textContent, t().panel.hook.unconfirmed)
+      assert.equal(root.querySelector('.announce')!.textContent, '')
+
+      // listed again, but still not configured
+      answer = boardOf([mine()], { hosts, webhooks })
+      click('.hook-target[data-host="local"][data-bot="Ops"]')
+      await until(() => !root.querySelector('.hook-unconfirmed') && !!hookUrl(root))
+      typeInto(window, hookUrl(root)!, 'https://hooks.example/ops')
+      await until(() => !root.querySelector<HTMLButtonElement>('.hook-save')!.disabled)
+      click('.hook-save')
+      await until(() => !!root.querySelector('.hook-unconfirmed'))
+      await settle()
+      assert.ok(root.querySelector('.hook-card'))
+      assert.equal(hookUrl(root)!.value, '')
+      assert.equal(root.querySelector('.announce')!.textContent, '')
+      assert.ok(!root.textContent!.includes(t().panel.hook.saved('Ops')))
+    }
+  )
+})
+
+test('a removal the returned board cannot confirm is never announced and keeps the card', async () => {
+  setLanguage('ko')
+  const connected = [hookOf({ hostId: 'local', bot: 'CEO', configured: true, preview: 'https://hooks.example/…' })]
+  const answers = [
+    boardOf([mine({ webhookConfigured: true })], { webhooks: [], webhookIndexError: true }),
+    boardOf([mine({ webhookConfigured: true })], { webhooks: connected })
+  ]
+  await withPanel(
+    boardOf([mine({ webhookConfigured: true })], { webhooks: connected }),
+    { 'webhook.setupCommand': ({ bot }: Hook) => setupOf(bot), 'webhook.save': () => answers.shift() },
+    async ({ root, click, post, settle, sent }) => {
+      for (const [round, reason] of ['index unreadable', 'still configured'].entries()) {
+        if (reason === 'still configured') {
+          // the settings read again: the bot is listed, the card back on it
+          post(boardOf([mine({ webhookConfigured: true })], { webhooks: connected }))
+          await until(() => !!root.querySelector('.hook-remove'))
+        } else {
+          click('.hook-toggle')
+          await until(() => !!root.querySelector('.hook-remove'))
+        }
+        click('.hook-remove')
+        await until(() => !!root.querySelector('.hook-remove-confirm'))
+        click('.hook-remove-confirm')
+        await until(() => sent('webhook.save').length === round + 1)
+        await settle()
+        await until(() => !!root.querySelector('.hook-unconfirmed'))
+        assert.ok(root.querySelector('.hook-card'), reason)
+        assert.equal(root.querySelector('.hook-unconfirmed')!.textContent, t().panel.hook.unconfirmedRemove, reason)
+        assert.equal(root.querySelector('.announce')!.textContent, '', reason)
+      }
+      assert.equal(sent('webhook.save').length, 2)
+    }
+  )
+})
