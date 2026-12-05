@@ -2598,3 +2598,511 @@ test('an open row a whole board drops reads the loaded closed list again, but a 
     }
   )
 })
+
+// the action webhook card, through the panel as the person uses it and the worker's RPC as it answers
+type Hook = NonNullable<Board['webhooks']>[number]
+const hookOf = (fields: Partial<Hook> & Pick<Hook, 'hostId' | 'bot'>): Hook => ({
+  configured: false,
+  preview: null,
+  secretError: false,
+  isRemote: fields.hostId !== 'local',
+  ...fields
+})
+const setupOf = (bot: string, isRemote = false) => ({
+  isRemote,
+  setupCommand: `orca automations create --bot='${bot}' --runs-in chat`,
+  setupCommandPwsh: `orca automations create --bot='${bot}' --pwsh`,
+  supportedShells: ['bash', 'zsh', 'PowerShell 7 (pwsh)'],
+  shellHint: t().shellHint
+})
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  let reject!: (failure: Error) => void
+  const promise = new Promise<T>((ok, fail) => {
+    resolve = ok
+    reject = fail
+  })
+  return { promise, resolve, reject }
+}
+const typeInto = (window: JSDOM['window'], input: HTMLInputElement, value: string) => {
+  input.value = value
+  input.dispatchEvent(new window.Event('input', { bubbles: true }))
+}
+const hookTarget = (root: HTMLElement, hostId: string, bot: string) =>
+  root.querySelector<HTMLButtonElement>(`.hook-target[data-host="${hostId}"][data-bot="${bot}"]`)!
+const hookUrl = (root: HTMLElement) => root.querySelector<HTMLInputElement>('.hook-card input.hook-url')
+
+test('the header toggle opens the webhook card lazily, shows each bot’s state apart, and stays open across boards', async () => {
+  setLanguage('en')
+  const webhooks = [
+    hookOf({ hostId: REMOTE, bot: 'CEO', configured: true, preview: 'https://hooks.example/…' }),
+    hookOf({ hostId: 'local', bot: 'Ops', configured: true, preview: 'https://ops.example/…', secretError: true }),
+    hookOf({ hostId: 'local', bot: 'CEO' })
+  ]
+  const board = boardOf([mine(), theirs({ webhookConfigured: true })], {
+    hosts: [{ ...localHost, readBots: ['CEO', 'Ops'] }, remoteHost],
+    webhooks
+  })
+  await withPanel(
+    board,
+    { 'webhook.setupCommand': ({ hostId, bot }: Hook) => setupOf(bot, hostId !== 'local') },
+    async ({ root, click, post, settle, sent }) => {
+      const toggle = root.querySelector<HTMLButtonElement>('.hook-toggle')!
+      assert.equal(root.querySelector('.hook-card'), null)
+      assert.equal(toggle.getAttribute('aria-expanded'), 'false')
+      assert.equal(toggle.title, 'Action webhooks: 1 of 3 connected, 1 unreadable')
+      assert.equal(toggle.querySelector('.hook-flag.danger')!.textContent, '!')
+      await settle()
+      assert.deepEqual(sent('webhook.setupCommand'), [])
+
+      click('.hook-toggle')
+      await until(() => !!root.querySelector('.hook-card pre.hook-command'))
+      assert.equal(toggle.getAttribute('aria-expanded'), 'true')
+      // this computer's bots first; the one that still needs setting up is picked
+      assert.deepEqual(
+        [...root.querySelectorAll<HTMLElement>('.hook-target')].map((button) => button.getAttribute('aria-label')),
+        ['CEO · SRP, Not set up', 'Ops, Unreadable', 'CEO · MyHome, Connected']
+      )
+      assert.equal(hookTarget(root, 'local', 'CEO').getAttribute('aria-pressed'), 'true')
+      // two bots named CEO each say their host; Ops, alone of its name on this computer, does not
+      assert.equal(hookTarget(root, 'local', 'CEO').querySelector('.host-badge')!.textContent, 'SRP')
+      assert.equal(hookTarget(root, REMOTE, 'CEO').querySelector('.host-badge')!.textContent, 'MyHome')
+      assert.equal(hookTarget(root, 'local', 'Ops').querySelector('.host-badge'), null)
+      assert.deepEqual(sent('webhook.setupCommand'), [{ hostId: 'local', bot: 'CEO' }])
+      assert.equal(root.querySelector('.hook-remote'), null)
+      assert.equal(root.querySelector('.hook-preview'), null)
+      assert.equal(root.querySelector('.hook-step-title')!.textContent, t().panel.hook.step1)
+
+      click(`.hook-target[data-host="${REMOTE}"][data-bot="CEO"]`)
+      await until(() => !!root.querySelector('.hook-remote'))
+      assert.equal(root.querySelector('.hook-preview')!.textContent, 'Sends to https://hooks.example/…')
+      assert.equal(root.querySelector('.hook-remote')!.textContent, t().panel.hook.remote('MyHome'))
+      assert.equal(root.querySelector('.hook-save')!.textContent!.trim(), 'Replace')
+      assert.ok(root.textContent!.includes(t().panel.hook.step2Replace))
+
+      click('.hook-target[data-host="local"][data-bot="Ops"]')
+      await until(() => !!root.querySelector('.hook-secret'))
+      assert.equal(root.querySelector('.hook-secret')!.textContent, t().panel.hook.secretError)
+      assert.equal(root.querySelector('.hook-state .hook-chip')!.getAttribute('data-status'), 'secretError')
+      await until(() => !!root.querySelector('pre.hook-command'))
+
+      // a board that comes on its own neither folds the card nor moves it to another bot
+      post({ ...board, loadedAt: 2 })
+      await settle()
+      assert.ok(root.querySelector('.hook-card'))
+      assert.equal(hookTarget(root, 'local', 'Ops').getAttribute('aria-pressed'), 'true')
+      assert.equal(sent('webhook.setupCommand').length, 3)
+
+      click('.hook-toggle')
+      await until(() => !root.querySelector('.hook-card'))
+      await settle()
+      assert.equal(sent('webhook.setupCommand').length, 3)
+    }
+  )
+})
+
+test('an item without a webhook opens the card on its own bot; saving clears the URL, folds the card and enables its actions', async () => {
+  setLanguage('en')
+  const of = theirs({ version: 3 })
+  const webhooks = [hookOf({ hostId: 'local', bot: 'CEO' }), hookOf({ hostId: REMOTE, bot: 'CEO' })]
+  const saving = deferred<Board>()
+  const secret = 'https://hooks.example/private-bearer-path'
+  await withPanel(
+    boardOf([of], { webhooks }),
+    {
+      'item.show': () => detailOf(of, { version: 3 }),
+      'webhook.setupCommand': ({ bot }: Hook) => setupOf(bot, true),
+      'webhook.save': () => saving.promise
+    },
+    async ({ root, window, click, sent, settle }) => {
+      click('button.item')
+      await until(() => !!root.querySelector('.action-bar'))
+      assert.ok([...root.querySelectorAll<HTMLButtonElement>('.action-bar .act')].every((button) => button.disabled))
+      assert.equal(root.querySelector('.hook-open')!.textContent, t().panel.hook.setUp)
+      click('.hook-open')
+      await until(() => !!root.querySelector('.hook-card pre.hook-command'))
+      // the card opens on the item's own bot, not on the first bot it lists
+      assert.equal(hookTarget(root, REMOTE, 'CEO').getAttribute('aria-pressed'), 'true')
+      assert.equal(hookTarget(root, 'local', 'CEO').getAttribute('aria-pressed'), 'false')
+      assert.deepEqual(sent('webhook.setupCommand'), [{ hostId: REMOTE, bot: 'CEO' }])
+      assert.equal(root.querySelector('.hook-remote')!.textContent, t().panel.hook.remote('MyHome'))
+
+      const input = hookUrl(root)!
+      assert.equal(input.type, 'password')
+      assert.equal(input.getAttribute('autocomplete'), 'off')
+      assert.equal(input.getAttribute('spellcheck'), 'false')
+      const save = root.querySelector<HTMLButtonElement>('.hook-save')!
+      assert.equal(save.disabled, true)
+      typeInto(window, input, `  ${secret} `)
+      await until(() => !save.disabled)
+      // a double press and Enter, all before the button shows it is busy: one request leaves
+      save.click()
+      save.click()
+      input.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+      await until(() => root.querySelector('.hook-save')?.textContent?.trim() === t().panel.hook.saving)
+      assert.equal(root.querySelector<HTMLButtonElement>('.hook-save')!.disabled, true)
+      root.querySelector<HTMLButtonElement>('.hook-save')!.click()
+      await settle()
+      assert.deepEqual(sent('webhook.save'), [{ hostId: REMOTE, bot: 'CEO', url: secret }])
+
+      saving.resolve(
+        boardOf([{ ...of, webhookConfigured: true }], {
+          webhooks: [webhooks[0]!, { ...webhooks[1]!, configured: true, preview: 'https://hooks.example/…' }]
+        })
+      )
+      await until(() => !root.querySelector('.hook-card'))
+      assert.equal(root.querySelector('.announce')!.textContent, t().panel.hook.saved('CEO · MyHome'))
+      // the returned board turns the item's action bar on at once
+      await until(() => !!root.querySelector('.action-bar .act:not([disabled])'))
+      assert.ok([...root.querySelectorAll<HTMLButtonElement>('.action-bar .act')].every((button) => !button.disabled))
+      assert.equal(root.querySelector('.hook-open'), null)
+      assert.equal(root.querySelector('.hook-toggle .hook-flag')!.textContent, '1')
+      assert.ok(!window.document.documentElement.outerHTML.includes('private-bearer-path'))
+
+      click('.hook-toggle')
+      await until(() => !!hookUrl(root))
+      assert.equal(hookUrl(root)!.value, '')
+      assert.equal(sent('webhook.save').length, 1)
+    }
+  )
+})
+
+test('a late command for an earlier bot is dropped, the shell switches, and copying falls back or says it failed', async () => {
+  setLanguage('ko')
+  const webhooks = [hookOf({ hostId: 'local', bot: 'CEO' }), hookOf({ hostId: 'local', bot: 'Ops' })]
+  const commands: Record<string, ReturnType<typeof deferred<ReturnType<typeof setupOf>>>> = {
+    CEO: deferred(),
+    Ops: deferred()
+  }
+  await withPanel(
+    boardOf([mine()], { hosts: [{ ...localHost, readBots: ['CEO', 'Ops'] }, remoteHost], webhooks }),
+    { 'webhook.setupCommand': ({ bot }: Hook) => commands[bot]!.promise },
+    async ({ root, window, click, sent, settle }) => {
+      const shown = () => root.querySelector('pre.hook-command')?.textContent ?? null
+      click('.hook-toggle')
+      await until(() => !!root.querySelector('.hook-loading'))
+      assert.equal(root.querySelector('.hook-loading')!.textContent, '명령을 불러오는 중…')
+      click('.hook-target[data-host="local"][data-bot="Ops"]')
+      await until(() => sent('webhook.setupCommand').length === 2)
+      commands.Ops!.resolve(setupOf('Ops'))
+      await until(() => shown() === setupOf('Ops').setupCommand)
+      // the answer for CEO, picked first, lands last: it never replaces what Ops shows
+      commands.CEO!.resolve(setupOf('CEO'))
+      await settle()
+      await settle()
+      assert.equal(shown(), setupOf('Ops').setupCommand)
+      assert.equal(root.querySelector('.hook-shell-hint')!.textContent, t().shellHint)
+
+      assert.equal(root.querySelector('[data-shell="bash"]')!.getAttribute('aria-pressed'), 'true')
+      assert.equal(root.querySelector('[data-shell="bash"]')!.textContent!.trim(), 'bash / zsh')
+      click('[data-shell="pwsh"]')
+      await until(() => shown() === setupOf('Ops').setupCommandPwsh)
+      assert.equal(root.querySelector('[data-shell="pwsh"]')!.getAttribute('aria-pressed'), 'true')
+
+      let copied = ''
+      let clipboard = true
+      let fallback = true
+      Object.defineProperty(window.navigator, 'clipboard', {
+        value: {
+          writeText: async (text: string) => {
+            if (!clipboard) throw new Error('denied')
+            copied = text
+          }
+        }
+      })
+      window.document.execCommand = () => {
+        copied = window.document.querySelector('textarea')!.value
+        return fallback
+      }
+      const note = () => root.querySelector('.hook-copy-note')
+      click('.hook-copy')
+      await until(() => note()?.textContent?.trim() === '명령을 복사했습니다. 터미널에 붙여넣으세요.')
+      assert.equal(copied, setupOf('Ops').setupCommandPwsh)
+      assert.equal(note()!.getAttribute('role'), 'status')
+
+      clipboard = false
+      copied = ''
+      click('[data-shell="bash"]')
+      await until(() => !note())
+      click('.hook-copy')
+      await until(() => !!note())
+      assert.equal(copied, setupOf('Ops').setupCommand)
+      assert.equal(note()!.getAttribute('role'), 'status')
+
+      fallback = false
+      click('.hook-copy')
+      await until(() => note()?.getAttribute('role') === 'alert')
+      assert.equal(note()!.textContent!.trim(), '복사하지 못했습니다. 명령을 직접 선택해 복사하세요.')
+      assert.equal(root.querySelector('.hook-card textarea'), null)
+    }
+  )
+})
+
+test('failures keep the card and what was typed; switching bots, closing or a bot leaving clears the URL', async () => {
+  setLanguage('fr')
+  const webhooks = [hookOf({ hostId: 'local', bot: 'CEO' }), hookOf({ hostId: 'local', bot: 'Ops' })]
+  const hosts = [{ ...localHost, readBots: ['CEO', 'Ops'] }, remoteHost]
+  let commandFails = true
+  let saveFails = true
+  await withPanel(
+    boardOf([mine()], { hosts, webhooks }),
+    {
+      'webhook.setupCommand': ({ bot }: Hook) => {
+        if (commandFails) throw new Error('Worker offline')
+        return setupOf(bot)
+      },
+      'webhook.save': () => {
+        if (saveFails) throw new Error('URL de webhook invalide https://leak.example/token')
+        return boardOf([mine()], { hosts, webhooks })
+      }
+    },
+    async ({ root, window, click, post, press, sent, settle }) => {
+      click('.hook-toggle')
+      await until(() => !!root.querySelector('.hook-setup-error'))
+      assert.match(
+        root.querySelector('.hook-setup-error')!.textContent!,
+        /Impossible de charger la commande : Worker offline/
+      )
+      commandFails = false
+      click('.hook-setup-error .link')
+      await until(() => !!root.querySelector('pre.hook-command'))
+      assert.equal(root.querySelector('.hook-setup-error'), null)
+
+      // not a URL: said at once, nothing sent
+      typeInto(window, hookUrl(root)!, 'hooks.example/abc')
+      await until(() => !root.querySelector<HTMLButtonElement>('.hook-save')!.disabled)
+      click('.hook-save')
+      await until(() => !!root.querySelector('.hook-error'))
+      assert.equal(root.querySelector('.hook-error')!.textContent, t().panel.hook.invalid)
+      assert.deepEqual(sent('webhook.save'), [])
+
+      typeInto(window, hookUrl(root)!, 'https://hooks.example/abc')
+      await until(() => !root.querySelector('.hook-error'))
+      click('.hook-save')
+      await until(() => !!root.querySelector('.hook-error'))
+      assert.equal(root.querySelector('.hook-error')!.textContent, 'Non enregistré : URL de webhook invalide …')
+      assert.ok(!root.textContent!.includes('leak.example'))
+      assert.ok(root.querySelector('.hook-card'))
+      assert.equal(hookUrl(root)!.value, 'https://hooks.example/abc')
+      assert.equal(root.querySelector<HTMLButtonElement>('.hook-save')!.disabled, false)
+      assert.equal(sent('webhook.save').length, 1)
+
+      // another bot: what was typed for the first is gone at once
+      click('.hook-target[data-host="local"][data-bot="Ops"]')
+      await until(() => hookTarget(root, 'local', 'Ops').getAttribute('aria-pressed') === 'true')
+      assert.equal(hookUrl(root)!.value, '')
+      assert.equal(root.querySelector('.hook-error'), null)
+
+      typeInto(window, hookUrl(root)!, 'https://hooks.example/ops')
+      click('.hook-close')
+      await until(() => !root.querySelector('.hook-card'))
+      click('.hook-toggle')
+      await until(() => !!hookUrl(root))
+      assert.equal(hookUrl(root)!.value, '')
+      assert.equal(hookTarget(root, 'local', 'Ops').getAttribute('aria-pressed'), 'true')
+
+      typeInto(window, hookUrl(root)!, 'https://hooks.example/ops')
+      press(hookUrl(root)!, 'Escape')
+      await until(() => !root.querySelector('.hook-card'))
+      click('.hook-toggle')
+      await until(() => !!hookUrl(root))
+      assert.equal(hookUrl(root)!.value, '')
+
+      // the bot being set up leaves the board: its form goes, the card says why and waits for a pick
+      typeInto(window, hookUrl(root)!, 'https://hooks.example/ops')
+      post(boardOf([mine()], { hosts, webhooks: [webhooks[0]!] }))
+      await until(() => !!root.querySelector('.hook-gone'))
+      assert.equal(hookUrl(root), null)
+      assert.equal(root.querySelector('.hook-gone')!.textContent, t().panel.hook.gone)
+      assert.equal(root.querySelectorAll('.hook-target').length, 1)
+      saveFails = false
+      click('.hook-target[data-host="local"][data-bot="CEO"]')
+      await until(() => !!hookUrl(root))
+      assert.equal(hookUrl(root)!.value, '')
+      assert.equal(root.querySelector('.hook-gone'), null)
+      await settle()
+      assert.equal(sent('webhook.save').length, 1)
+    }
+  )
+})
+
+test('a connected bot is replaced with a new URL, or removed only after a second press', async () => {
+  setLanguage('en')
+  const connected = [hookOf({ hostId: 'local', bot: 'CEO', configured: true, preview: 'https://hooks.example/…' })]
+  const of = mine({ version: 3, webhookConfigured: true })
+  let removal: 'fail' | 'ok' = 'fail'
+  await withPanel(
+    boardOf([of], { webhooks: connected }),
+    {
+      'item.show': () => detailOf(of, { version: 3 }),
+      'webhook.setupCommand': ({ bot }: Hook) => setupOf(bot),
+      'webhook.save': ({ url }: { url: string }) => {
+        if (url === '' && removal === 'fail') throw new Error('Cannot save webhook settings')
+        return url === ''
+          ? boardOf([{ ...of, webhookConfigured: false }], { webhooks: [hookOf({ hostId: 'local', bot: 'CEO' })] })
+          : boardOf([of], { webhooks: connected })
+      }
+    },
+    async ({ root, window, click, sent }) => {
+      click('button.item')
+      await until(() => !!root.querySelector('.action-bar .act:not([disabled])'))
+      assert.equal(root.querySelector('.hook-open'), null)
+      click('.hook-toggle')
+      await until(() => !!hookUrl(root))
+      assert.equal(root.querySelector('.hook-save')!.textContent!.trim(), 'Replace')
+      typeInto(window, hookUrl(root)!, 'https://hooks.example/rotated')
+      await until(() => !root.querySelector<HTMLButtonElement>('.hook-save')!.disabled)
+      click('.hook-save')
+      await until(() => !root.querySelector('.hook-card'))
+      assert.deepEqual(sent('webhook.save'), [{ hostId: 'local', bot: 'CEO', url: 'https://hooks.example/rotated' }])
+
+      click('.hook-toggle')
+      await until(() => !!root.querySelector('.hook-remove'))
+      click('.hook-remove')
+      await until(() => !!root.querySelector('.hook-confirm'))
+      assert.equal(root.querySelector('.hook-confirm .note')!.textContent, t().panel.hook.removeWarn('CEO'))
+      click('.hook-remove-cancel')
+      await until(() => !root.querySelector('.hook-confirm'))
+      assert.equal(sent('webhook.save').length, 1)
+
+      click('.hook-remove')
+      await until(() => !!root.querySelector('.hook-remove-confirm'))
+      click('.hook-remove-confirm')
+      await until(() => !!root.querySelector('.hook-error'))
+      assert.equal(root.querySelector('.hook-error')!.textContent, 'Not removed: Cannot save webhook settings')
+      assert.ok(root.querySelector('.hook-card'))
+      assert.ok([...root.querySelectorAll<HTMLButtonElement>('.action-bar .act')].every((button) => !button.disabled))
+
+      removal = 'ok'
+      click('.hook-remove-confirm')
+      await until(() => !root.querySelector('.hook-card'))
+      assert.deepEqual(sent('webhook.save').at(-1), { hostId: 'local', bot: 'CEO', url: '' })
+      assert.equal(sent('webhook.save').length, 3)
+      assert.equal(root.querySelector('.announce')!.textContent, t().panel.hook.removed('CEO'))
+      await until(() => !!root.querySelector('.hook-open'))
+      assert.ok([...root.querySelectorAll<HTMLButtonElement>('.action-bar .act')].every((button) => button.disabled))
+    }
+  )
+})
+
+test('a bot whose saved webhook cannot be read says so on its item and opens the card on it', async () => {
+  setLanguage('en')
+  const of = mine({ bot: 'Ops', version: 3, webhookConfigured: true })
+  const webhooks = [
+    hookOf({ hostId: 'local', bot: 'CEO' }),
+    hookOf({ hostId: 'local', bot: 'Ops', configured: true, preview: 'https://ops.example/…', secretError: true })
+  ]
+  await withPanel(
+    boardOf([of], { hosts: [{ ...localHost, readBots: ['CEO', 'Ops'] }, remoteHost], webhooks }),
+    { 'item.show': () => detailOf(of, { version: 3 }), 'webhook.setupCommand': ({ bot }: Hook) => setupOf(bot) },
+    async ({ root, click, sent }) => {
+      click('button.item')
+      await until(() => !!root.querySelector('.hook-open'))
+      assert.equal(root.querySelector('.hook-hint .note')!.textContent, t().panel.hook.secretNote)
+      assert.equal(root.querySelector('.hook-open')!.textContent, t().panel.hook.fix)
+      click('.hook-open')
+      await until(() => !!root.querySelector('.hook-secret'))
+      assert.equal(hookTarget(root, 'local', 'Ops').getAttribute('aria-pressed'), 'true')
+      await until(() => sent('webhook.setupCommand').length === 1)
+      assert.deepEqual(sent('webhook.setupCommand'), [{ hostId: 'local', bot: 'Ops' }])
+    }
+  )
+})
+
+test('a save whose secret cannot be read back keeps the card open on the bot and says so', async () => {
+  setLanguage('ko')
+  const webhooks = [hookOf({ hostId: 'local', bot: 'CEO' })]
+  const unreadable = [
+    hookOf({ hostId: 'local', bot: 'CEO', configured: true, preview: 'https://hooks.example/…', secretError: true })
+  ]
+  await withPanel(
+    boardOf([mine()], { webhooks }),
+    {
+      'webhook.setupCommand': ({ bot }: Hook) => setupOf(bot),
+      'webhook.save': () => boardOf([mine({ webhookConfigured: true })], { webhooks: unreadable })
+    },
+    async ({ root, window, click, sent, settle }) => {
+      click('.hook-toggle')
+      await until(() => !!hookUrl(root))
+      typeInto(window, hookUrl(root)!, 'https://hooks.example/abc')
+      await until(() => !root.querySelector<HTMLButtonElement>('.hook-save')!.disabled)
+      click('.hook-save')
+      await until(() => !!root.querySelector('.hook-secret'))
+      await settle()
+      assert.ok(root.querySelector('.hook-card'))
+      assert.equal(
+        root.querySelector('.hook-secret')!.textContent,
+        '저장된 Webhook URL을 읽을 수 없습니다. URL을 다시 저장하거나 제거하세요.'
+      )
+      assert.equal(hookUrl(root)!.value, '')
+      assert.equal(root.querySelector('.hook-save')!.textContent!.trim(), '교체')
+      assert.equal(root.querySelector('.hook-toggle .hook-flag.danger')!.textContent, '!')
+      assert.equal(sent('webhook.save').length, 1)
+    }
+  )
+})
+
+test('the webhook card speaks the same keys in English, French and Korean', () => {
+  const shape = (value: unknown): unknown =>
+    value && typeof value === 'object'
+      ? Object.fromEntries(Object.entries(value).map(([key, inner]) => [key, shape(inner)]))
+      : typeof value === 'function'
+        ? `fn${value.length}`
+        : typeof value
+  const of = (language: 'en' | 'fr' | 'ko') => {
+    setLanguage(language)
+    return t()
+  }
+  try {
+    const [en, fr, ko] = [of('en'), of('fr'), of('ko')]
+    assert.deepEqual(shape(fr), shape(en))
+    assert.deepEqual(shape(ko), shape(en))
+    const hook = (strings: typeof en) => strings.panel.hook
+    for (const [key, text] of Object.entries(hook(ko)))
+      if (typeof text === 'string' && !['bash', 'pwsh', 'urlPlaceholder', 'urlLabel'].includes(key))
+        assert.notEqual(text, (hook(en) as Record<string, unknown>)[key], key)
+    assert.equal(hook(ko).toggle(1, 3, 1), '액션 Webhook: 3개 중 1개 연결, 1개 읽기 오류')
+    assert.equal(hook(fr).toggle(2, 3, 0), 'Webhooks d’actions : 2 sur 3 connectés')
+  } finally {
+    setLanguage('en')
+  }
+})
+
+test('the webhook card scrolls its command inside itself and wraps the rest at 280, 320 and 380 px', async () => {
+  const long = 'un-bot-au-nom-vraiment-tres-long-pour-une-barre-laterale-etroite'
+  const webhooks = [hookOf({ hostId: 'local', bot: long }), hookOf({ hostId: REMOTE, bot: long, configured: true })]
+  for (const [language, width] of [
+    ['ko', 280],
+    ['fr', 320],
+    ['en', 380]
+  ] as const) {
+    setLanguage(language)
+    await withPanel(
+      boardOf([mine()], {
+        hosts: [
+          { ...localHost, readBots: [long] },
+          { ...remoteHost, readBots: [long] }
+        ],
+        webhooks
+      }),
+      { 'webhook.setupCommand': ({ bot, hostId }: Hook) => setupOf(bot, hostId !== 'local') },
+      async ({ root, window, click }) => {
+        window.document.documentElement.style.width = `${width}px`
+        const css = (selector: string) => window.getComputedStyle(root.querySelector(selector)!)
+        click('.hook-toggle')
+        await until(() => !!root.querySelector('pre.hook-command'))
+        assert.equal(css('pre.hook-command').overflowX, 'auto', `${width}`)
+        assert.equal(css('pre.hook-command').whiteSpace, 'pre')
+        assert.equal(css('pre.hook-command').maxWidth, '100%')
+        assert.equal(css('.hook-card').minWidth, '0')
+        assert.equal(css('.hook-card').overflowWrap, 'anywhere')
+        for (const selector of ['.hook-row', '.hook-shells', '.hook-hint, .hook-row'])
+          assert.equal(css(selector).flexWrap, 'wrap')
+        for (const selector of ['.hook-name', '.hook-target .host-badge', '.hook-state strong'])
+          assert.equal(css(selector).textOverflow, 'ellipsis', selector)
+        assert.equal(css('.hook-url').minWidth, '0')
+        assert.equal(css('.hook-card .act').height, 'auto')
+      }
+    )
+  }
+})

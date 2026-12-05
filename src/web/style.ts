@@ -341,4 +341,36 @@ mark { border-radius: 2px; padding: 0 1px; background: color-mix(in srgb, var(--
   .row-note { padding-left: 10px; }
   .item { column-gap: 8px; }
 }
+
+/* the action webhook card: a header toggle opens it, saving folds it; nothing in it widens the panel */
+.hook-toggle { position: relative; }
+.hook-toggle[aria-expanded="true"] { background: var(--hover); color: var(--fg); }
+.hook-flag { position: absolute; top: 0; right: -2px; min-width: 13px; height: 13px; padding: 0 3px; border-radius: 999px; background: var(--muted); color: var(--fg); font-size: 9px; font-weight: 700; line-height: 13px; text-align: center; box-shadow: 0 0 0 2px var(--surface); }
+.hook-flag.danger { background: var(--destructive); color: #fff; }
+.hook-card { display: flex; flex-direction: column; gap: 8px; min-width: 0; max-width: 100%; margin: -4px 4px 0; padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--muted); font-size: 11.5px; overflow-wrap: anywhere; }
+.hook-card > *, .hook-target-detail > *, .hook-step > * { min-width: 0; max-width: 100%; }
+.hook-head { display: flex; align-items: flex-start; gap: 8px; }
+.hook-title { flex: 1 1 auto; min-width: 0; margin: 0; font-size: 12px; font-weight: 600; }
+.hook-card .act { height: auto; min-height: 24px; max-width: 100%; padding: 3px 9px; text-align: left; }
+.hook-close { flex: none; }
+.hook-targets { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
+.hook-target { display: flex; align-items: center; gap: 6px; width: 100%; min-width: 0; padding: 5px 7px; border: 1px solid transparent; border-radius: 6px; background: none; color: var(--fg); font-size: 11.5px; text-align: left; cursor: pointer; }
+.hook-target:hover { background: var(--hover); }
+.hook-target[aria-pressed="true"] { border-color: var(--input); background: var(--hover-solid); }
+.hook-target:focus-visible, .hook-command:focus-visible, .hook-url:focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; }
+.hook-name { flex: 1 1 auto; }
+.hook-chip { flex: none; height: 16px; font-size: 10.5px; }
+.hook-target-detail { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.hook-state { display: flex; align-items: center; gap: 6px; min-width: 0; margin: 0; font-size: 12px; }
+.hook-step { display: flex; flex-direction: column; gap: 6px; min-width: 0; padding-top: 8px; border-top: 1px solid var(--border); }
+.hook-step-title { margin: 0; font-size: 11.5px; font-weight: 600; }
+.hook-shells, .hook-row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-width: 0; }
+.hook-command { display: block; width: 100%; max-width: 100%; max-height: 132px; margin: 0; padding: 7px 9px; overflow-x: auto; overflow-y: auto; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); color: var(--fg); font: 10.5px/1.5 "SF Mono", SFMono-Regular, ui-monospace, Menlo, Consolas, monospace; white-space: pre; overflow-wrap: normal; word-break: normal; }
+.hook-url { min-width: 0; max-width: 100%; }
+.act.danger { border-color: color-mix(in srgb, var(--destructive) 55%, transparent); color: var(--destructive); }
+.act.danger.solid { background: var(--destructive); border-color: transparent; color: #fff; font-weight: 600; }
+.act.danger:disabled { opacity: .45; }
+.hook-confirm { display: flex; flex-direction: column; gap: 5px; padding: 7px 9px; border: 1px solid color-mix(in srgb, var(--destructive) 45%, transparent); border-radius: 6px; }
+.hook-hint { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; min-width: 0; }
+.hook-hint .link { padding: 0; }
 `
