@@ -63,7 +63,8 @@ vstack 플러그인의 관리자와 맡기기(`v-mode`), 지휘(`orchestrate-iss
 - `src/protocol.ts`의 패널 ↔ 워커 공용 계약
 - `src/worker.ts`의 `orca` CLI 실행, 답변 전송(`answerItem`), 채팅 열기(`openChat`), 보안·신뢰 경계
 - `storage:own`과 secrets의 저장 포맷
-- `src/server/webhooks.ts`의 URL 검증, secret 저장, 외부 POST, setup 명령 생성
+- `src/server/webhooks.ts`의 URL 검증, secret 저장, 외부 POST, setup 명령 생성 및 그 명령의 `pick` 필드와 맞물리는 `actionPayload` 계약
+- `src/server/redact.ts`의 URL 가림
 - `src/server/exec.ts`·`src/server/avatars.ts`의 OS별 프로세스 실행, 실행 파일 검증, 로컬 경로 탐색
 
 ## 등급별 배치

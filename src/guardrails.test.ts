@@ -42,6 +42,8 @@ test('shared translations use type-only imports', () => {
     const hint = 'i18n.ts is loaded by both worker and panel; use import type'
     if (ts.isImportDeclaration(node)) assert(node.importClause?.isTypeOnly, hint)
     if (ts.isImportEqualsDeclaration(node)) assert(node.isTypeOnly, hint)
+    if (ts.isExportDeclaration(node) && node.moduleSpecifier) assert(node.isTypeOnly, hint)
+    if (ts.isCallExpression(node)) assert(node.expression.kind !== ts.SyntaxKind.ImportKeyword, hint)
     ts.forEachChild(node, visit)
   }
   visit(parse('src/i18n.ts'))
